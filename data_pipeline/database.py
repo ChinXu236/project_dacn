@@ -1,416 +1,250 @@
-import hashlib
-import json
-import re
 import sqlite3
-from pathlib import Path
-from typing import Dict, List, Optional
+import json
+import os
+import hashlib
+import secrets
+from datetime import datetime
+from typing import List, Dict, Optional, Any
 
-BASE_DIR = Path(__file__).resolve().parent
-DB_PATH = BASE_DIR / "database.db"
-DOC_INDEX_PATH = BASE_DIR / "doc_index.json"
-
-
-def get_connection() -> sqlite3.Connection:
-    con = sqlite3.connect(DB_PATH)
-    con.row_factory = sqlite3.Row
-    return con
+DB_PATH = os.path.join(os.path.dirname(__file__), "dacn_multisubject.db")
 
 
-# ==============================================================================
-# 1. QUẢN LÝ NGƯỜI DÙNG & PHIÊN LÀM BÀI (USERS & TEST SESSIONS)
-# ==============================================================================
+def get_connection(db_path: str = DB_PATH) -> sqlite3.Connection:
+    conn = sqlite3.connect(db_path)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA foreign_keys = ON;")
+    return conn
 
-def _hash_password(password: str) -> str:
-    return hashlib.sha256(password.encode("utf-8")).hexdigest()
+
+def init_db(db_path: str = DB_PATH) -> None:
+    conn = get_connection(db_path)
+    cur = conn.cursor()
+
+    # 1. Bảng Môn học (Mới - hỗ trợ kiến trúc đa môn)
+    cur.execute("""
+    CREATE TABLE IF NOT EXISTS subjects (
+        subject_id INTEGER PRIMARY KEY AUTOINCREMENT,
+        subject_name TEXT NOT NULL UNIQUE,
+        description TEXT,
+        bloom_target_json TEXT NOT NULL,   -- VD: {"1": 0.3, "2": 0.4, "3": 0.3}
+        quality_report_json TEXT,          -- Lưu kết quả 4 chỉ số kiểm định bộ đề
+        created_at TEXT DEFAULT CURRENT_TIMESTAMP
+    );
+    """)
+
+    # 2. Bảng Người dùng (Nâng cấp bảo mật có salt)
+    cur.execute("""
+    CREATE TABLE IF NOT EXISTS users (
+        user_id INTEGER PRIMARY KEY AUTOINCREMENT,
+        username TEXT NOT NULL UNIQUE,
+        password_hash TEXT NOT NULL,
+        role TEXT DEFAULT 'student',       -- 'student' hoặc 'lecturer'
+        created_at TEXT DEFAULT CURRENT_TIMESTAMP
+    );
+    """)
+
+    # 3. Bảng Khái niệm (Gắn subject_id, không phụ thuộc ID tĩnh)
+    cur.execute("""
+    CREATE TABLE IF NOT EXISTS concepts (
+        concept_id TEXT NOT NULL,          -- VD: C01, C02... trong phạm vi từng môn
+        subject_id INTEGER NOT NULL,
+        name TEXT NOT NULL,
+        description TEXT,
+        bloom_required INTEGER DEFAULT 2,  -- Mức Bloom yêu cầu của chủ đề (1, 2, 3)
+        doc_references_json TEXT,          -- [{"file": "bai1.pdf", "pages": [3, 4], "snippet": "..."}]
+        PRIMARY KEY (concept_id, subject_id),
+        FOREIGN KEY (subject_id) REFERENCES subjects(subject_id) ON DELETE CASCADE
+    );
+    """)
+
+    # 4. Bảng Quan hệ đồ thị (Tiên quyết & Liên kết câu hỏi)
+    cur.execute("""
+    CREATE TABLE IF NOT EXISTS edges (
+        edge_id INTEGER PRIMARY KEY AUTOINCREMENT,
+        subject_id INTEGER NOT NULL,
+        source_id TEXT NOT NULL,
+        target_id TEXT NOT NULL,
+        edge_type TEXT NOT NULL,           -- 'prerequisite' hoặc 'question_concept'
+        weight REAL DEFAULT 1.0,
+        FOREIGN KEY (subject_id) REFERENCES subjects(subject_id) ON DELETE CASCADE
+    );
+    """)
+
+    # 5. Bảng Câu hỏi (Có mức Bloom & trích dẫn học liệu gốc chống bịa đặt)
+    cur.execute("""
+    CREATE TABLE IF NOT EXISTS questions (
+        question_id TEXT NOT NULL,
+        subject_id INTEGER NOT NULL,
+        content TEXT NOT NULL,
+        options_json TEXT NOT NULL,        -- {"A": "...", "B": "...", "C": "...", "D": "..."}
+        correct_answer TEXT NOT NULL,
+        explanation TEXT,
+        bloom_level INTEGER NOT NULL,      -- 1: Nhận biết, 2: Thông hiểu, 3: Vận dụng/Phân tích
+        source_snippet TEXT,               -- Đoạn văn bản gốc trong slide/giáo trình
+        source_page TEXT,
+        PRIMARY KEY (question_id, subject_id),
+        FOREIGN KEY (subject_id) REFERENCES subjects(subject_id) ON DELETE CASCADE
+    );
+    """)
+
+    # 6. Bảng Phiên làm bài
+    cur.execute("""
+    CREATE TABLE IF NOT EXISTS test_sessions (
+        session_id INTEGER PRIMARY KEY AUTOINCREMENT,
+        user_id INTEGER,
+        subject_id INTEGER NOT NULL,
+        mode TEXT DEFAULT 'quick',
+        score REAL,
+        started_at TEXT DEFAULT CURRENT_TIMESTAMP,
+        completed_at TEXT,
+        FOREIGN KEY (user_id) REFERENCES users(user_id) ON DELETE SET NULL,
+        FOREIGN KEY (subject_id) REFERENCES subjects(subject_id) ON DELETE CASCADE
+    );
+    """)
+
+    # 7. Bảng Chi tiết câu trả lời
+    cur.execute("""
+    CREATE TABLE IF NOT EXISTS responses (
+        response_id INTEGER PRIMARY KEY AUTOINCREMENT,
+        session_id INTEGER NOT NULL,
+        subject_id INTEGER NOT NULL,
+        question_id TEXT NOT NULL,
+        selected_answer TEXT,
+        is_correct INTEGER NOT NULL,
+        FOREIGN KEY (session_id) REFERENCES test_sessions(session_id) ON DELETE CASCADE
+    );
+    """)
+
+    # 8. Bảng Điểm thành thạo GAT theo từng khái niệm
+    cur.execute("""
+    CREATE TABLE IF NOT EXISTS gnn_mastery_scores (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        session_id INTEGER NOT NULL,
+        subject_id INTEGER NOT NULL,
+        concept_id TEXT NOT NULL,
+        mastery_prob REAL NOT NULL,
+        status TEXT NOT NULL,              -- 'weak' (<0.5), 'moderate' (0.5-0.75), 'mastered' (>0.75)
+        FOREIGN KEY (session_id) REFERENCES test_sessions(session_id) ON DELETE CASCADE
+    );
+    """)
+
+    conn.commit()
+    conn.close()
 
 
-def register_user(username: str, password: str) -> int:
-    clean_username = username.strip()
-    if not clean_username or not password:
-        raise ValueError("Tên đăng nhập và mật khẩu không được để trống.")
+# --- BẢO MẬT TÀI KHOẢN (PBKDF2-HMAC-SHA256 + SALT) ---
+def hash_password(password: str) -> str:
+    salt = secrets.token_hex(16)
+    pwd_hash = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt.encode("utf-8"), 100_000).hex()
+    return f"{salt}${pwd_hash}"
+
+
+def verify_password(password: str, stored_value: str) -> bool:
+    if "$" not in stored_value:
+        return False
+    salt, pwd_hash = stored_value.split("$", 1)
+    check_hash = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt.encode("utf-8"), 100_000).hex()
+    return secrets.compare_digest(pwd_hash, check_hash)
+
+
+def register_user(username: str, password: str, role: str = "student", db_path: str = DB_PATH) -> Optional[int]:
+    conn = get_connection(db_path)
     try:
-        with get_connection() as con:
-            cur = con.execute(
-                "INSERT INTO users(username, password_hash) VALUES (?, ?)",
-                (clean_username, _hash_password(password)),
-            )
-            return cur.lastrowid
-    except sqlite3.IntegrityError as exc:
-        raise ValueError(f"Tên đăng nhập '{clean_username}' đã tồn tại.") from exc
-
-
-def authenticate_user(username: str, password: str) -> Optional[int]:
-    with get_connection() as con:
-        row = con.execute(
-            "SELECT user_id, password_hash FROM users WHERE username = ?",
-            (username.strip(),),
-        ).fetchone()
-        if row and row["password_hash"] == _hash_password(password):
-            return row["user_id"]
-        return None
-
-
-def start_test_session(user_id: Optional[int] = None) -> int:
-    with get_connection() as con:
-        cur = con.execute(
-            "INSERT INTO test_sessions(user_id) VALUES (?)",
-            (user_id,),
+        cur = conn.execute(
+            "INSERT INTO users (username, password_hash, role) VALUES (?, ?, ?)",
+            (username.strip(), hash_password(password), role)
         )
+        conn.commit()
         return cur.lastrowid
+    except sqlite3.IntegrityError:
+        return None
+    finally:
+        conn.close()
 
 
-# ==============================================================================
-# 2. LỌC CÂU HỎI ÔN TẬP & LẤY ĐỀ THI (FILTER QUESTIONS)
-# ==============================================================================
-
-def get_all_concepts() -> List[Dict]:
-    with get_connection() as con:
-        rows = con.execute("SELECT * FROM concepts ORDER BY concept_id").fetchall()
-        return [dict(r) for r in rows]
-
-
-def get_diagnostic_test(limit_per_concept: int = 1, include_answer: bool = False) -> List[Dict]:
-    """Lấy bộ câu hỏi chẩn đoán đầu vào phủ đều 27 khái niệm (tránh trùng câu giữa các concept)."""
-    if limit_per_concept <= 0:
-        return []
-
-    cols = "q.question_id, q.question_text, q.option_a, q.option_b, q.option_c, q.option_d, q.difficulty"
-    if include_answer:
-        cols += ", q.correct_answer"
-
-    selected: Dict[str, Dict] = {}
-    with get_connection() as con:
-        concepts = [r["concept_id"] for r in con.execute("SELECT concept_id FROM concepts ORDER BY concept_id")]
-        for cid in concepts:
-            exclude_ids = list(selected.keys())
-            if exclude_ids:
-                placeholders = ",".join(["?"] * len(exclude_ids))
-                sql = f"""
-                    SELECT {cols}
-                    FROM questions q
-                    JOIN question_concept_map m ON q.question_id = m.question_id
-                    WHERE m.concept_id = ? AND q.question_id NOT IN ({placeholders})
-                    ORDER BY m.weight DESC, RANDOM()
-                    LIMIT ?
-                """
-                params = [cid, *exclude_ids, limit_per_concept]
-            else:
-                sql = f"""
-                    SELECT {cols}
-                    FROM questions q
-                    JOIN question_concept_map m ON q.question_id = m.question_id
-                    WHERE m.concept_id = ?
-                    ORDER BY m.weight DESC, RANDOM()
-                    LIMIT ?
-                """
-                params = [cid, limit_per_concept]
-
-            rows = con.execute(sql, params).fetchall()
-            for r in rows:
-                selected[r["question_id"]] = dict(r)
-    return list(selected.values())
+def authenticate_user(username: str, password: str, db_path: str = DB_PATH) -> Optional[Dict[str, Any]]:
+    conn = get_connection(db_path)
+    row = conn.execute("SELECT * FROM users WHERE username = ?", (username.strip(),)).fetchone()
+    conn.close()
+    if row and verify_password(password, row["password_hash"]):
+        return dict(row)
+    return None
 
 
-def get_review_questions(
-    concept_ids: Optional[List[str]] = None,
-    difficulty: Optional[str] = None,
-    limit: int = 20,
-    include_answer: bool = False,
-) -> List[Dict]:
-    """Lọc câu hỏi ôn tập theo danh sách concept yếu (từ GNN) và độ khó."""
-    if limit <= 0:
-        return []
-
-    cols = "DISTINCT q.question_id, q.question_text, q.option_a, q.option_b, q.option_c, q.option_d, q.difficulty"
-    if include_answer:
-        cols += ", q.correct_answer"
-
-    query = f"""
-        SELECT {cols}
-        FROM questions q
-        LEFT JOIN question_concept_map m ON q.question_id = m.question_id
-        WHERE 1=1
-    """
-    params = []
-
-    if concept_ids:
-        placeholders = ",".join(["?"] * len(concept_ids))
-        query += f" AND m.concept_id IN ({placeholders})"
-        params.extend(concept_ids)
-
-    if difficulty:
-        query += " AND q.difficulty = ?"
-        params.append(difficulty)
-
-    query += " ORDER BY RANDOM() LIMIT ?"
-    params.append(limit)
-
-    with get_connection() as con:
-        rows = con.execute(query, params).fetchall()
-        return [dict(r) for r in rows]
+# --- QUẢN LÝ MÔN HỌC ĐỘNG ---
+def create_subject(
+    subject_name: str,
+    bloom_target: Dict[str, float],
+    description: str = "",
+    db_path: str = DB_PATH
+) -> int:
+    conn = get_connection(db_path)
+    cur = conn.execute(
+        """
+        INSERT INTO subjects (subject_name, description, bloom_target_json)
+        VALUES (?, ?, ?)
+        ON CONFLICT(subject_name) DO UPDATE SET
+            description=excluded.description,
+            bloom_target_json=excluded.bloom_target_json
+        """,
+        (subject_name.strip(), description, json.dumps(bloom_target, ensure_ascii=False))
+    )
+    conn.commit()
+    row = conn.execute("SELECT subject_id FROM subjects WHERE subject_name = ?", (subject_name.strip(),)).fetchone()
+    conn.close()
+    return row["subject_id"]
 
 
-# ==============================================================================
-# 3. XỬ LÝ LOGIC CHẤM ĐIỂM & TÍNH ĐIỂM THÀNH THẠO SƠ BỘ (GRADING)
-# ==============================================================================
+def save_subject_knowledge_graph(
+    subject_id: int,
+    concepts: List[Dict[str, Any]],
+    edges: List[Dict[str, Any]],
+    questions: List[Dict[str, Any]],
+    quality_report: Dict[str, Any],
+    db_path: str = DB_PATH
+) -> None:
+    """Lưu toàn bộ đồ thị khái niệm, cạnh, bộ câu hỏi và báo cáo kiểm định của 1 môn."""
+    conn = get_connection(db_path)
+    cur = conn.cursor()
 
-def grade_submission(
-    answers: Dict[str, str],
-    session_id: Optional[int] = None,
-) -> Dict:
-    """
-    Chấm điểm bài làm từ dict {question_id: chosen_option ('A'|'B'|'C'|'D')}.
-    - Lưu kết quả vào user_answers, test_sessions và mastery_scores (nếu có session_id).
-    - Trả về tổng điểm (thang 10), chi tiết từng câu và điểm thành thạo sơ bộ theo từng concept.
-    """
-    if not answers:
-        return {"total_questions": 0, "correct_count": 0, "score_10": 0.0, "details": [], "concept_scores": {}}
+    # Xóa dữ liệu cũ của môn nếu tái khởi tạo
+    cur.execute("DELETE FROM concepts WHERE subject_id = ?", (subject_id,))
+    cur.execute("DELETE FROM edges WHERE subject_id = ?", (subject_id,))
+    cur.execute("DELETE FROM questions WHERE subject_id = ?", (subject_id,))
 
-    q_ids = list(answers.keys())
-    placeholders = ",".join(["?"] * len(q_ids))
-
-    with get_connection() as con:
-        q_rows = con.execute(
-            f"SELECT question_id, correct_answer, difficulty FROM questions WHERE question_id IN ({placeholders})",
-            q_ids,
-        ).fetchall()
-        correct_map = {r["question_id"]: r["correct_answer"] for r in q_rows}
-
-        map_rows = con.execute(
-            f"SELECT question_id, concept_id, weight FROM question_concept_map WHERE question_id IN ({placeholders})",
-            q_ids,
-        ).fetchall()
-
-        details = []
-        correct_count = 0
-        for qid, chosen in answers.items():
-            chosen_clean = str(chosen).strip().upper()
-            actual = correct_map.get(qid, "")
-            is_correct = 1 if (actual and chosen_clean == actual) else 0
-            correct_count += is_correct
-            details.append({
-                "question_id": qid,
-                "chosen": chosen_clean,
-                "correct_answer": actual,
-                "is_correct": bool(is_correct),
-            })
-
-        total = len(details)
-        score_10 = round((correct_count / total) * 10.0, 2) if total > 0 else 0.0
-
-        concept_weighted_earned = {}
-        concept_weighted_total = {}
-        detail_lookup = {d["question_id"]: (1.0 if d["is_correct"] else 0.0) for d in details}
-
-        for r in map_rows:
-            qid = r["question_id"]
-            cid = r["concept_id"]
-            w = float(r["weight"])
-            if qid in detail_lookup:
-                concept_weighted_earned[cid] = concept_weighted_earned.get(cid, 0.0) + w * detail_lookup[qid]
-                concept_weighted_total[cid] = concept_weighted_total.get(cid, 0.0) + w
-
-        concept_scores = {
-            cid: round(concept_weighted_earned[cid] / concept_weighted_total[cid], 4)
-            for cid in sorted(concept_weighted_total.keys())
-            if concept_weighted_total[cid] > 0
-        }
-
-        if session_id is not None:
-            con.execute(
-                "UPDATE test_sessions SET submitted_at = CURRENT_TIMESTAMP, score = ? WHERE session_id = ?",
-                (score_10, session_id),
+    for c in concepts:
+        cur.execute(
+            """INSERT INTO concepts (concept_id, subject_id, name, description, bloom_required, doc_references_json)
+               VALUES (?, ?, ?, ?, ?, ?)""",
+            (
+                c["concept_id"], subject_id, c["name"], c.get("description", ""),
+                c.get("bloom_required", 2), json.dumps(c.get("doc_references", []), ensure_ascii=False)
             )
-            con.executemany(
-                "INSERT INTO user_answers(session_id, question_id, chosen, is_correct) VALUES (?, ?, ?, ?)",
-                [(session_id, d["question_id"], d["chosen"], int(d["is_correct"])) for d in details],
-            )
-            con.executemany(
-                "INSERT INTO mastery_scores(session_id, concept_id, score) VALUES (?, ?, ?)",
-                [(session_id, cid, sc) for cid, sc in concept_scores.items()],
-            )
-
-    return {
-        "session_id": session_id,
-        "total_questions": total,
-        "correct_count": correct_count,
-        "score_10": score_10,
-        "details": details,
-        "concept_scores": concept_scores,
-    }
-
-
-def save_gnn_mastery_scores(session_id: int, gnn_scores: Dict[str, float]) -> None:
-    """Lưu hoặc cập nhật điểm thành thạo sau khi mô hình GNN suy luận."""
-    with get_connection() as con:
-        con.execute("DELETE FROM mastery_scores WHERE session_id = ?", (session_id,))
-        con.executemany(
-            "INSERT INTO mastery_scores(session_id, concept_id, score) VALUES (?, ?, ?)",
-            [(session_id, cid, float(sc)) for cid, sc in gnn_scores.items()],
         )
 
+    for e in edges:
+        cur.execute(
+            """INSERT INTO edges (subject_id, source_id, target_id, edge_type, weight)
+               VALUES (?, ?, ?, ?, ?)""",
+            (subject_id, e["source_id"], e["target_id"], e["edge_type"], e.get("weight", 1.0))
+        )
 
-# ==============================================================================
-# 4. TRÍCH XUẤT NGUỒN TÀI LIỆU THAM KHẢO (SLIDE & GIÁO TRÌNH TỪ DOC_INDEX.JSON)
-# ==============================================================================
+    for q in questions:
+        cur.execute(
+            """INSERT INTO questions (question_id, subject_id, content, options_json, correct_answer,
+                                      explanation, bloom_level, source_snippet, source_page)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (
+                q["question_id"], subject_id, q["content"],
+                json.dumps(q["options"], ensure_ascii=False), q["correct_answer"],
+                q.get("explanation", ""), q["bloom_level"],
+                q.get("source_snippet", ""), str(q.get("source_page", ""))
+            )
+        )
 
-def _parse_page_numbers(page_str: Optional[str]) -> List[int]:
-    if not page_str:
-        return []
-    cleaned = re.sub(r"\(.*?\)", "", str(page_str))
-    pages = []
-    for part in cleaned.split(","):
-        part = part.strip()
-        if not part:
-            continue
-        if "-" in part:
-            bounds = part.split("-", 1)
-            a_str, b_str = bounds[0].strip(), bounds[1].strip()
-            if a_str.isdigit() and b_str.isdigit():
-                a, b = int(a_str), int(b_str)
-                if a <= b:
-                    pages.extend(range(a, b + 1))
-        elif part.isdigit():
-            pages.append(int(part))
-    return sorted(set(pages))
-
-
-def _load_doc_index() -> Dict[tuple, str]:
-    if not DOC_INDEX_PATH.exists():
-        return {}
-    try:
-        raw = json.loads(DOC_INDEX_PATH.read_text(encoding="utf-8"))
-        if not isinstance(raw, list):
-            return {}
-        index = {}
-        for item in raw:
-            if isinstance(item, dict) and "file" in item and "page" in item:
-                index[(str(item["file"]), int(item["page"]))] = str(item.get("text", ""))
-        return index
-    except (json.JSONDecodeError, ValueError, TypeError, OSError):
-        return {}
-
-
-def _extract_excerpts(
-    doc_map: Dict[tuple, str],
-    file_name: Optional[str],
-    pages_label: Optional[str],
-    max_excerpt_chars: int,
-) -> List[Dict]:
-    if not file_name or not pages_label:
-        return []
-    pages = _parse_page_numbers(pages_label)
-    return [
-        {"page": p, "text": doc_map[(file_name, p)][:max_excerpt_chars]}
-        for p in pages
-        if (file_name, p) in doc_map
-    ]
-
-
-def get_concept_references(concept_id: str, max_excerpt_chars: int = 600) -> Optional[Dict]:
-    """
-    Trích xuất thông tin slide, giáo trình và nội dung văn bản tương ứng từ doc_index.json
-    cho một concept_id cụ thể.
-    """
-    with get_connection() as con:
-        row = con.execute("SELECT * FROM concepts WHERE concept_id = ?", (concept_id,)).fetchone()
-        if not row:
-            return None
-        concept = dict(row)
-
-        prereqs = [
-            dict(r)
-            for r in con.execute(
-                """
-                SELECT c.concept_id, c.concept_name
-                FROM concept_prerequisites p
-                JOIN concepts c ON p.source_id = c.concept_id
-                WHERE p.target_id = ?
-                """,
-                (concept_id,),
-            ).fetchall()
-        ]
-
-    doc_map = _load_doc_index()
-
-    slide_file = concept.get("slide_file") or ""
-    slide_pages_label = concept.get("slide_pages") or ""
-    slide_excerpts = _extract_excerpts(doc_map, slide_file, slide_pages_label, max_excerpt_chars)
-
-    textbook_file = concept.get("textbook_file") or ""
-    textbook_pages_label = concept.get("textbook_pages") or ""
-    textbook_excerpts = _extract_excerpts(doc_map, textbook_file, textbook_pages_label, max_excerpt_chars)
-
-    return {
-        "concept_id": concept["concept_id"],
-        "concept_name": concept["concept_name"],
-        "chapter": concept["chapter"],
-        "description": concept["description"],
-        "prerequisites": prereqs,
-        "slide": {
-            "file": slide_file,
-            "pages_label": slide_pages_label,
-            "excerpts": slide_excerpts,
-        },
-        "textbook": {
-            "file": textbook_file,
-            "pages_label": textbook_pages_label,
-            "excerpts": textbook_excerpts,
-        },
-    }
-
-
-def get_question_references(question_id: str) -> List[Dict]:
-    """Lấy toàn bộ nguồn tài liệu tham khảo của các khái niệm gắn với một câu hỏi."""
-    with get_connection() as con:
-        rows = con.execute(
-            "SELECT concept_id FROM question_concept_map WHERE question_id = ? ORDER BY weight DESC",
-            (question_id,),
-        ).fetchall()
-    return [ref for r in rows if (ref := get_concept_references(r["concept_id"])) is not None]
-
-
-# ==============================================================================
-# KIỂM THỬ NHANH KHI CHẠY TRỰC TIẾP FILE
-# ==============================================================================
-if __name__ == "__main__":
-    import sys
-
-    if "--quiz" in sys.argv:
-        sid = start_test_session()
-        qs = get_review_questions(limit=20)
-        ans = {}
-
-        print(f"=== BẮT ĐẦU BÀI TEST (Session #{sid} - {len(qs)} Câu) ===")
-        for i, q in enumerate(qs, 1):
-            print(f"\nCâu {i} [{q['question_id']}] ({q['difficulty']}): {q['question_text']}")
-            print(f"  A. {q['option_a']}")
-            print(f"  B. {q['option_b']}")
-            print(f"  C. {q['option_c']}")
-            print(f"  D. {q['option_d']}")
-            ans[q["question_id"]] = input("Chọn đáp án (A/B/C/D): ").strip().upper()
-
-        res = grade_submission(ans, session_id=sid)
-        print(f"\n=== KẾT QUẢ: {res['score_10']}/10 ({res['correct_count']}/{len(qs)} câu đúng) ===")
-        for d in res["details"]:
-            if not d["is_correct"]:
-                refs = get_question_references(d["question_id"])
-                ref_str = ", ".join(
-                    f"{r['concept_name']} ({r['slide']['file']} tr.{r['slide']['pages_label']})"
-                    for r in refs
-                )
-                print(f"- Sai {d['question_id']} (Chọn {d['chosen']}, Đúng: {d['correct_answer']}) -> Ôn lại: {ref_str}")
-    else:
-        print("1. Test lọc câu hỏi ôn tập cho C08 (Đường găng CPM):")
-        qs = get_review_questions(concept_ids=["C08"], limit=3, include_answer=True)
-        for q in qs:
-            print(f"   - {q['question_id']} [{q['difficulty']}]: {q['question_text'][:60]}... -> Đáp án: {q['correct_answer']}")
-
-        print("\n2. Test chấm điểm giả lập:")
-        sample_answers = {q["question_id"]: q["correct_answer"] for q in qs}
-        res = grade_submission(sample_answers)
-        print(f"   - Điểm: {res['score_10']}/10 | Concept scores: {res['concept_scores']}")
-
-        print("\n3. Test trích xuất nguồn tài liệu cho C08:")
-        ref = get_concept_references("C08")
-        print(f"   - {ref['concept_name']} | Slide: {ref['slide']['file']} (tr.{ref['slide']['pages_label']}) | Giáo trình: {ref['textbook']['file']} (tr.{ref['textbook']['pages_label']})")
+    cur.execute(
+        "UPDATE subjects SET quality_report_json = ? WHERE subject_id = ?",
+        (json.dumps(quality_report, ensure_ascii=False), subject_id)
+    )
+    conn.commit()
+    conn.close()
