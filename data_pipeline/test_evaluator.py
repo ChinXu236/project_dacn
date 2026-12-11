@@ -123,7 +123,7 @@ class TestQualityEvaluator:
 
         return {
             "overall_score": overall_score,
-            "passed": overall_score >= 75.0 and coverage_score >= 0.90 and actual_vec[2] >= (target_vec[2] - 0.10),
+            "passed": bool(overall_score >= 75.0 and coverage_score >= 0.90 and actual_vec[2] >= (target_vec[2] - 0.10)),
             "metrics": {
                 "concept_coverage": round(coverage_score * 100, 2),
                 "bloom_alignment": round(bloom_alignment_score * 100, 2),
