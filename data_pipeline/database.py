@@ -3,6 +3,7 @@ import sqlite3
 import json
 import os
 import hashlib
+import math
 import mimetypes
 import secrets
 import uuid
@@ -20,6 +21,8 @@ SHARE_DATA_DIR = os.path.join(ROOT_DIR, "share_data")
 DEFAULT_SUBJECT_NAME = "Quản lý dự án CNTT"
 DEFAULT_BLOOM_TARGET = {"1": 0.3, "2": 0.4, "3": 0.3}
 ALLOWED_DOCUMENT_EXTENSIONS = {".pdf", ".pptx", ".docx"}
+TRAINING_DATA_SCHEMA_VERSION = 1
+TRAINING_CONSENT_VERSION = "quiz-training-v1"
 
 
 def get_connection(db_path: str = DB_PATH) -> sqlite3.Connection:
@@ -241,6 +244,16 @@ def init_db(db_path: str = DB_PATH) -> None:
                 FOREIGN KEY (subject_id) REFERENCES subjects(subject_id) ON DELETE CASCADE,
                 FOREIGN KEY (uploaded_by) REFERENCES users(user_id) ON DELETE SET NULL
             );
+            CREATE TABLE IF NOT EXISTS training_submissions (
+                submission_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                schema_version INTEGER NOT NULL,
+                consent_version TEXT NOT NULL,
+                subject_fingerprint TEXT NOT NULL,
+                concepts_json TEXT NOT NULL,
+                edges_json TEXT NOT NULL,
+                responses_json TEXT NOT NULL,
+                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+            );
             CREATE INDEX IF NOT EXISTS idx_sessions_user_subject
                 ON test_sessions(user_id, subject_id, completed_at);
             CREATE INDEX IF NOT EXISTS idx_responses_session
@@ -249,6 +262,8 @@ def init_db(db_path: str = DB_PATH) -> None:
                 ON gnn_mastery_scores(session_id, subject_id);
             CREATE INDEX IF NOT EXISTS idx_documents_subject
                 ON subject_documents(subject_id, created_at);
+            CREATE INDEX IF NOT EXISTS idx_training_submissions_subject
+                ON training_submissions(subject_fingerprint, created_at);
             """
         )
         _ensure_column(conn, "concepts", "chapter", "TEXT NOT NULL DEFAULT ''")
@@ -427,13 +442,16 @@ def save_subject_knowledge_graph(
                 )
 
             for edge in edges:
+                edge_type = edge.get("edge_type") or edge.get("relation")
+                if edge_type == "tests":
+                    edge_type = "question_concept"
                 conn.execute(
                     """INSERT INTO edges
                        (subject_id, source_id, target_id, edge_type, weight)
                        VALUES (?, ?, ?, ?, ?)""",
                     (
                         subject_id, edge["source_id"], edge["target_id"],
-                        edge.get("edge_type", edge.get("relation", "question_concept")),
+                        edge_type or "question_concept",
                         float(edge.get("weight", 1.0)),
                     ),
                 )
@@ -542,8 +560,12 @@ def get_subject_bundle(
         edges: list[Dict[str, Any]] = [
             {
                 **dict(row),
+                "edge_type": (
+                    "question_concept" if row["edge_type"] == "tests"
+                    else row["edge_type"]
+                ),
                 "relation": (
-                    "tests" if row["edge_type"] == "question_concept"
+                    "tests" if row["edge_type"] in {"tests", "question_concept"}
                     else row["edge_type"]
                 ),
             }
@@ -896,8 +918,11 @@ def save_responses(
                     ),
                 )
             for concept_id, raw_score in mastery_scores.items():
-                score = min(1.0, max(0.0, float(raw_score)))
-                status = "weak" if score < 0.5 else "moderate" if score < 0.7 else "mastered"
+                score = float(raw_score)
+                if not math.isfinite(score):
+                    raise ValueError(f"Điểm thành thạo không hợp lệ cho {concept_id}.")
+                score = min(1.0, max(0.0, score))
+                status = "weak" if score < 0.5 else "moderate" if score < 0.75 else "mastered"
                 conn.execute(
                     """INSERT INTO gnn_mastery_scores
                        (session_id, subject_id, concept_id, mastery_prob, status)
@@ -922,6 +947,136 @@ def save_responses(
                     for concept_id, score in mastery_scores.items()
                 },
             }
+    finally:
+        conn.close()
+
+
+def save_training_submission(
+    concepts: List[Dict[str, Any]],
+    edges: List[Dict[str, Any]],
+    details: List[Dict[str, Any]],
+    consent: bool,
+    db_path: str = DB_PATH,
+) -> int:
+    """Store a consented, de-identified quiz snapshot for offline model training."""
+    if not consent:
+        raise ValueError("Cần có sự đồng ý trước khi lưu bài làm để huấn luyện.")
+    if not concepts or not details:
+        raise ValueError("Bài làm cần có khái niệm và câu trả lời.")
+
+    training_concepts: List[Dict[str, Any]] = []
+    concept_ids: set[str] = set()
+    for concept in concepts:
+        concept_id = str(concept.get("concept_id", "")).strip()
+        if not concept_id or concept_id in concept_ids:
+            raise ValueError("Danh sách khái niệm có ID trống hoặc bị trùng.")
+        concept_ids.add(concept_id)
+        training_concepts.append({
+            "concept_id": concept_id,
+            "name": str(concept.get("name") or concept.get("concept_name") or concept_id),
+            "description": str(concept.get("description", "")),
+            "bloom_required": int(concept.get("bloom_required", 2)),
+        })
+
+    training_edges: List[Dict[str, Any]] = []
+    for edge in edges:
+        raw_type = str(edge.get("relation") or edge.get("edge_type") or "")
+        if raw_type in {"tests", "question_concept"}:
+            edge_type = "question_concept"
+        elif raw_type == "prerequisite":
+            edge_type = raw_type
+        else:
+            continue
+
+        source_id = str(edge.get("source_id", "")).strip()
+        target_id = str(edge.get("target_id", "")).strip()
+        if not source_id or target_id not in concept_ids:
+            continue
+        if edge_type == "prerequisite" and source_id not in concept_ids:
+            continue
+        weight = float(edge.get("weight", 1.0))
+        if not math.isfinite(weight) or weight <= 0:
+            raise ValueError("Trọng số cạnh dùng cho huấn luyện không hợp lệ.")
+        training_edges.append({
+            "source_id": source_id,
+            "target_id": target_id,
+            "edge_type": edge_type,
+            "weight": weight,
+        })
+
+    training_responses: List[Dict[str, Any]] = []
+    seen_question_ids: set[str] = set()
+    for detail in details:
+        question_id = str(detail.get("question_id", "")).strip()
+        if not question_id or question_id in seen_question_ids:
+            raise ValueError("Danh sách câu trả lời có ID trống hoặc bị trùng.")
+        seen_question_ids.add(question_id)
+        training_responses.append({
+            "question_id": question_id,
+            "is_correct": bool(detail.get("is_correct")),
+        })
+
+    graph_json = json.dumps(
+        {"concepts": training_concepts, "edges": training_edges},
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+    subject_fingerprint = hashlib.sha256(graph_json.encode("utf-8")).hexdigest()
+    concepts_json = json.dumps(training_concepts, ensure_ascii=False)
+    edges_json = json.dumps(training_edges, ensure_ascii=False)
+    responses_json = json.dumps(training_responses, ensure_ascii=False)
+
+    conn = get_connection(db_path)
+    try:
+        with conn:
+            cursor = conn.execute(
+                """INSERT INTO training_submissions
+                   (schema_version, consent_version, subject_fingerprint,
+                    concepts_json, edges_json, responses_json)
+                   VALUES (?, ?, ?, ?, ?, ?)""",
+                (
+                    TRAINING_DATA_SCHEMA_VERSION,
+                    TRAINING_CONSENT_VERSION,
+                    subject_fingerprint,
+                    concepts_json,
+                    edges_json,
+                    responses_json,
+                ),
+            )
+            if cursor.lastrowid is None:
+                raise RuntimeError("Không thể lưu dữ liệu huấn luyện.")
+            return int(cursor.lastrowid)
+    finally:
+        conn.close()
+
+
+def get_training_submissions(
+    db_path: str = DB_PATH,
+) -> List[Dict[str, Any]]:
+    """Read consented training snapshots in their stored structured form."""
+    conn = get_connection(db_path)
+    try:
+        rows = conn.execute(
+            """SELECT submission_id, schema_version, consent_version,
+                      subject_fingerprint, concepts_json, edges_json,
+                      responses_json, created_at
+               FROM training_submissions
+               ORDER BY submission_id"""
+        ).fetchall()
+        return [
+            {
+                "submission_id": int(row["submission_id"]),
+                "schema_version": int(row["schema_version"]),
+                "consent_version": row["consent_version"],
+                "subject_fingerprint": row["subject_fingerprint"],
+                "concepts": json.loads(row["concepts_json"]),
+                "edges": json.loads(row["edges_json"]),
+                "responses": json.loads(row["responses_json"]),
+                "created_at": row["created_at"],
+            }
+            for row in rows
+        ]
     finally:
         conn.close()
 
