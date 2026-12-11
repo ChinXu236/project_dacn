@@ -56,6 +56,8 @@ def _init_state() -> None:
         "loaded_history_details": None,
         "loaded_history_total_q": 0,
         "limit_per_concept": 1,
+        "training_data_saved": False,
+        "training_save_error": None,
         "preview_pdf_path": None,
         "quality_subject_id": None,
         "scroll_to_top_after_grade": False,
@@ -100,6 +102,9 @@ def _reset_quiz() -> None:
     st.session_state.mastery_scores = None
     st.session_state.loaded_history_details = None
     st.session_state.loaded_history_total_q = 0
+    st.session_state.training_data_saved = False
+    st.session_state.training_save_error = None
+    st.session_state.pop("save_quiz_for_training", None)
     st.session_state.scroll_to_top_after_grade = False
 
 
@@ -195,10 +200,10 @@ def _history_for_user_and_subject() -> list[HistoryRecord]:
             if subject_id > 0 else []
         )
     records = cast(list[HistoryRecord], st.session_state.local_history)
-    return [
+    return list(reversed([
         record for record in records
         if record["subject_id"] == subject_id and record["user_id"] is None
-    ]
+    ]))
 
 
 def _record_result(
@@ -474,21 +479,22 @@ with st.sidebar:
             quiz_questions, cast(list[Edge], subject["edges"])
         )
         details = _make_grade_details(quiz_questions, answers)
-        scores = run_gnn_diagnosis(
-            details, subject["concepts"], subject["edges"], subject["questions"],
-            use_default_gnn=subject["subject_id"] == 1,
-        )
-        result = {
-            "correct_count": sum(item["is_correct"] for item in details),
-            "details": details,
-        }
-        st.session_state.grade_result = result
-        st.session_state.answered_count = len(answers)
-        st.session_state.mastery_scores = scores
-        st.session_state.loaded_history_details = None
-        user = cast(User | None, st.session_state.user)
-        _record_result(subject, details, scores, len(quiz_questions))
-        st.rerun()
+        try:
+            scores = run_gnn_diagnosis(
+                details, subject["concepts"], subject["edges"]
+            )
+        except (ImportError, KeyError, OSError, RuntimeError, TypeError, ValueError) as error:
+            st.error(f"Không thể chạy chẩn đoán GNN: {error}")
+        else:
+            _record_result(subject, details, scores, len(quiz_questions))
+            st.session_state.grade_result = {
+                "correct_count": sum(item["is_correct"] for item in details),
+                "details": details,
+            }
+            st.session_state.answered_count = len(answers)
+            st.session_state.mastery_scores = scores
+            st.session_state.loaded_history_details = None
+            st.rerun()
 
     st.divider()
     st.markdown("### Kho tài liệu")
@@ -555,8 +561,8 @@ with st.sidebar:
     st.divider()
     st.markdown("### Chú thích bản đồ")
     st.markdown("🔴 **Đỏ (< 50%):** Lỗ hổng kiến thức")
-    st.markdown("🟠 **Cam (50–69%):** Cần củng cố")
-    st.markdown("🟢 **Xanh (≥ 70%):** Đã nắm vững")
+    st.markdown("🟠 **Cam (50–74%):** Cần củng cố")
+    st.markdown("🟢 **Xanh (≥ 75%):** Đã nắm vững")
 
 
 subject = _active_subject()
@@ -596,6 +602,16 @@ with tab_quiz:
                 f"Đúng **{grade_summary['correct_count']}** / **{len(questions)}** câu; "
                 f"đã trả lời **{st.session_state.answered_count}** câu."
             )
+            if st.session_state.training_data_saved:
+                st.caption(
+                    "Bài làm đã được lưu, không gắn với tài khoản, để huấn luyện AI "
+                    "theo lựa chọn của bạn."
+                )
+            if st.session_state.training_save_error:
+                st.error(
+                    f"Không thể lưu dữ liệu huấn luyện: "
+                    f"{st.session_state.training_save_error}"
+                )
         with st.form("diagnostic_quiz_form"):
             user_answers: dict[str, str] = {}
             for index, question in enumerate(questions, start=1):
@@ -610,17 +626,48 @@ with tab_quiz:
                     original: shown for shown, original in shown_to_original.items()
                 }
                 answer_detail: GradeDetail | None = grade_details.get(question_id)
+                correct_key = str(question.get("correct_answer", "")).upper()
+                graded = st.session_state.grade_result is not None
                 bloom = question.get("bloom_level", "—")
+                question_status = ""
+                if graded:
+                    if answer_detail:
+                        question_status = (
+                            "✅ "
+                            if answer_detail.get("is_correct")
+                            else "❌ "
+                        )
+                    else:
+                        question_status = "⚪ "
                 st.markdown(
-                    f"**Câu {index} ({question_id} · Bloom {bloom}):** "
+                    f"**{question_status}Câu {index} ({question_id} · Bloom {bloom}):** "
                     f"{question.get('content', question.get('question_text', ''))}"
                 )
+
+                def format_quiz_option(
+                    shown: str,
+                    mapping: dict[str, str] = shown_to_original,
+                    option_map: dict[str, str] = options,
+                    correct: str = correct_key,
+                    detail: GradeDetail | None = answer_detail,
+                    is_graded: bool = graded,
+                ) -> str:
+                    original = mapping[shown]
+                    marker = ""
+                    if is_graded and original == correct:
+                        marker = "✅ "
+                    elif (
+                        is_graded
+                        and detail
+                        and original == str(detail.get("chosen", "")).upper()
+                    ):
+                        marker = "❌ "
+                    return f"{marker}{shown}. {option_map.get(original, '')}"
+
                 selected = st.radio(
                     f"Chọn đáp án {question_id}",
                     ["A", "B", "C", "D"],
-                    format_func=lambda shown, mapping=shown_to_original, option_map=options: (
-                        f"{shown}. {option_map.get(mapping[shown], '')}"
-                    ),
+                    format_func=format_quiz_option,
                     index=(
                         ["A", "B", "C", "D"].index(original_to_shown[answer_detail["chosen"]])
                         if answer_detail and answer_detail.get("chosen") in original_to_shown else None
@@ -632,6 +679,15 @@ with tab_quiz:
                 if selected:
                     user_answers[question_id] = shown_to_original[selected]
                 st.divider()
+            save_for_training = st.checkbox(
+                "Đồng ý lưu bài làm không gắn với tài khoản để huấn luyện/cải thiện AI (tùy chọn)",
+                help=(
+                    "Chỉ lưu đồ thị khái niệm và trạng thái đúng/sai; không lưu "
+                    "tài khoản hoặc phương án cụ thể bạn đã chọn."
+                ),
+                disabled=st.session_state.grade_result is not None,
+                key="save_quiz_for_training",
+            )
             submitted = st.form_submit_button(
                 "Nộp bài & Phân tích",
                 type="primary",
@@ -643,21 +699,43 @@ with tab_quiz:
                 st.warning(f"Hãy trả lời tối thiểu {minimum} câu trước khi nộp.")
             else:
                 details = _make_grade_details(questions, user_answers)
-                scores = run_gnn_diagnosis(
-                    details, subject["concepts"], subject["edges"], subject["questions"],
-                    use_default_gnn=subject["subject_id"] == 1,
-                )
-                correct_count = sum(bool(item["is_correct"]) for item in details)
-                st.session_state.grade_result = {
-                    "correct_count": correct_count,
-                    "details": details,
-                }
-                st.session_state.answered_count = len(user_answers)
-                st.session_state.mastery_scores = scores
-                st.session_state.loaded_history_details = None
-                user = cast(User | None, st.session_state.user)
-                _record_result(subject, details, scores, len(questions))
-                st.rerun()
+                if save_for_training and not st.session_state.training_data_saved:
+                    try:
+                        db.save_training_submission(
+                            subject["concepts"],
+                            subject["edges"],
+                            details,
+                            consent=True,
+                        )
+                    except (
+                        KeyError, RuntimeError, TypeError, ValueError, sqlite3.Error,
+                    ) as error:
+                        st.session_state.training_save_error = str(error)
+                    else:
+                        st.session_state.training_data_saved = True
+                        st.session_state.training_save_error = None
+                try:
+                    scores = run_gnn_diagnosis(
+                        details, subject["concepts"], subject["edges"]
+                    )
+                except (ImportError, KeyError, OSError, RuntimeError, TypeError, ValueError) as error:
+                    st.error(f"Không thể chạy chẩn đoán GNN: {error}")
+                    if st.session_state.training_save_error:
+                        st.error(
+                            f"Không thể lưu dữ liệu huấn luyện: "
+                            f"{st.session_state.training_save_error}"
+                        )
+                else:
+                    _record_result(subject, details, scores, len(questions))
+                    correct_count = sum(bool(item["is_correct"]) for item in details)
+                    st.session_state.grade_result = {
+                        "correct_count": correct_count,
+                        "details": details,
+                    }
+                    st.session_state.answered_count = len(user_answers)
+                    st.session_state.mastery_scores = scores
+                    st.session_state.loaded_history_details = None
+                    st.rerun()
 
 with tab_graph:
     scores = cast(dict[str, float] | None, st.session_state.mastery_scores)
@@ -674,8 +752,8 @@ with tab_graph:
             else (grade_result or {}).get("details", [])
         )
         red = sum(scores.get(item["concept_id"], 0.5) < 0.5 for item in concepts)
-        orange = sum(0.5 <= scores.get(item["concept_id"], 0.5) < 0.7 for item in concepts)
-        green = sum(scores.get(item["concept_id"], 0.5) >= 0.7 for item in concepts)
+        orange = sum(0.5 <= scores.get(item["concept_id"], 0.5) < 0.75 for item in concepts)
+        green = sum(scores.get(item["concept_id"], 0.5) >= 0.75 for item in concepts)
         c1, c2, c3, c4 = st.columns(4)
         c1.metric("Tổng khái niệm", len(concepts))
         c2.metric("🔴 Lỗ hổng", red)
@@ -722,8 +800,8 @@ with tab_route:
     else:
         threshold = float(st.radio(
             "Phạm vi ôn tập",
-            [0.5, 0.7],
-            format_func=lambda value: "Chỉ lỗ hổng (<50%)" if value == 0.5 else "Lỗ hổng và củng cố (<70%)",
+            [0.5, 0.75],
+            format_func=lambda value: "Chỉ lỗ hổng (<50%)" if value == 0.5 else "Lỗ hổng và củng cố (<75%)",
             horizontal=True,
         ))
         subject_concepts = cast(list[Concept], subject["concepts"])
@@ -784,12 +862,16 @@ with tab_history:
         st.caption("Guest: lịch sử chỉ được giữ trong phiên trình duyệt.")
     if not history:
         st.info("Chưa có lịch sử làm bài cho tài khoản và môn học hiện tại.")
-    for index, record in enumerate(reversed(history), start=1):
+    for index, record in enumerate(history, start=1):
+        attempt_number = len(history) - index + 1
         with st.container(border=True):
             c1, c2, c3, c4 = st.columns([1, 2, 1, 1])
-            c1.markdown(f"**Lần #{index}**")
+            c1.markdown(f"**Lần #{attempt_number}**")
             c2.caption(record["submitted_at"])
-            c3.metric("Số câu đúng", f"{record['correct_count']}/{record['answered_count']}")
+            c3.metric(
+                "Số câu đúng",
+                f"{record['correct_count']}/{record['total_questions']}",
+            )
             c4.metric("Điểm", f"{record['score_10']}/10")
             if record["saved_scores"] and st.button(
                 "Nạp lại bản đồ",
@@ -815,6 +897,7 @@ with tab_create:
             type=["pdf", "pptx", "docx"],
             accept_multiple_files=True,
         )
+        st.caption("Cần cấu hình GEMINI_API_KEY để sinh bộ đề từ học liệu.")
         training_consent = st.checkbox(
             "Cho phép dùng tài liệu này làm dữ liệu huấn luyện sau này (không bắt buộc).",
             value=False,
@@ -883,11 +966,10 @@ with tab_create:
                 st.session_state.quality_subject_id = new_id
                 st.session_state.quality_edited_questions = None
                 _reset_quiz()
-                st.success(
-                    "Đã tạo môn học. Câu hỏi do adapter mẫu tạo cần được giảng viên rà soát."
-                )
+                st.success("Đã tạo môn học. Câu hỏi do AI tạo cần được giảng viên rà soát.")
             except (
-                ValueError, OSError, RuntimeError, KeyError, TypeError, sqlite3.Error
+                ValueError, OSError, RuntimeError, KeyError, TypeError,
+                ImportError, sqlite3.Error,
             ) as error:
                 st.error(f"Không thể tạo bộ đề: {error}")
     subjects = cast(dict[int, Subject], st.session_state.subjects)
