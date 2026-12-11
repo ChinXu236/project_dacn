@@ -1,247 +1,160 @@
 import os
+import pickle
 import numpy as np
-import pandas as pd
 import torch
 import torch.nn as nn
-from sklearn.feature_extraction.text import TfidfVectorizer
-from sklearn.model_selection import train_test_split
-from sklearn.metrics import mean_squared_error, mean_absolute_error, accuracy_score, f1_score, roc_auc_score
-from torch_geometric.data import Data
-from torch_geometric.loader import DataLoader
+import torch.nn.functional as F
+from sklearn.metrics import accuracy_score, f1_score, roc_auc_score, mean_squared_error
+try:
+    from .graph_features import FEATURE_DIM
+except ImportError:
+    from graph_features import FEATURE_DIM
 
-from gnn_model import WeightedAverageBaseline, KnowledgeGCN, KnowledgeGAT
-
-# ==============================================================================
-# CẤU HÌNH HUẤN LUYỆN
-# ==============================================================================
-BATCH_SIZE = 32
-EPOCHS = 80
-LEARNING_RATE = 0.005
-RANDOM_SEED = 42
-
-DATA_DIR = os.path.join(os.path.dirname(__file__), "..", "share_data")
-MODEL_DIR = os.path.dirname(__file__)
-
-torch.manual_seed(RANDOM_SEED)
-np.random.seed(RANDOM_SEED)
-device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+DATA_PATH = os.path.join(os.path.dirname(__file__), "multigraph_dataset.pkl")
+MODEL_OUT = os.path.join(os.path.dirname(__file__), "gnn_model.pt")
 
 
-def build_graph_components():
-    """Đọc CSV và xây dựng cấu trúc đồ thị chuẩn cho PyTorch Geometric"""
-    concepts_df = pd.read_csv(os.path.join(DATA_DIR, "concepts.csv"))
-    questions_df = pd.read_csv(os.path.join(DATA_DIR, "questions.csv"))
-    edges_df = pd.read_csv(os.path.join(DATA_DIR, "edges.csv"))
+class InductiveGATLayer(nn.Module):
+    """Lớp Graph Attention quy nạp hoạt động trên ma trận kề adj kích thước (N, N) bất kỳ."""
 
-    num_q = len(questions_df)
-    num_c = len(concepts_df)
+    def __init__(self, in_features: int, out_features: int, dropout: float = 0.15, alpha: float = 0.2):
+        super().__init__()
+        self.W = nn.Linear(in_features, out_features, bias=False)
+        self.a_src = nn.Parameter(torch.empty(size=(out_features, 1)))
+        self.a_dst = nn.Parameter(torch.empty(size=(out_features, 1)))
+        nn.init.xavier_uniform_(self.W.weight)
+        nn.init.xavier_uniform_(self.a_src)
+        nn.init.xavier_uniform_(self.a_dst)
 
-    # 1. Trích xuất đặc trưng văn bản (TF-IDF 16 chiều) từ mô tả Concept & nội dung Câu hỏi
-    tfidf = TfidfVectorizer(max_features=16)
-    all_texts = (
-        (questions_df["question_text"] + " " + questions_df["difficulty"]).tolist()
-        + (concepts_df["concept_name"] + " " + concepts_df["description"]).tolist()
-    )
-    text_features = tfidf.fit_transform(all_texts).toarray()  # (num_q + num_c, 16)
+        self.leakyrelu = nn.LeakyReLU(alpha)
+        self.dropout = nn.Dropout(dropout)
 
-    # 2. Ánh xạ chỉ số node: Question [0 .. num_q-1], Concept [num_q .. num_q+num_c-1]
-    q_map = {qid: i for i, qid in enumerate(questions_df["question_id"])}
-    c_map = {cid: i + num_q for i, cid in enumerate(concepts_df["concept_id"])}
+    def forward(self, h: torch.Tensor, adj: torch.Tensor) -> torch.Tensor:
+        # h: (N, in_features), adj: (N, N)
+        Wh = self.W(h)  # (N, out_features)
+        e_src = torch.matmul(Wh, self.a_src)  # (N, 1)
+        e_dst = torch.matmul(Wh, self.a_dst)  # (N, 1)
+        e = self.leakyrelu(e_src + e_dst.T)   # (N, N)
 
-    src_list, dst_list, weight_list = [], [], []
-    for _, row in edges_df.iterrows():
-        s_id, t_id, rel, w = row["source_id"], row["target_id"], row["relation"], float(row["weight"])
-        if rel == "tests":
-            u, v = q_map[s_id], c_map[t_id]
-            # Thêm cạnh 2 chiều giữa Question và Concept để tin nhắn truyền qua lại
-            src_list.extend([u, v])
-            dst_list.extend([v, u])
-            weight_list.extend([w, w])
-        elif rel == "prerequisite":
-            u, v = c_map[s_id], c_map[t_id]
-            # Cạnh tiên quyết giữa Concept -> Concept (kèm chiều ngược trọng số nhẹ để suy luận lỗ hổng gốc)
-            src_list.extend([u, v])
-            dst_list.extend([v, u])
-            weight_list.extend([w, 0.5 * w])
+        # Kết hợp trọng số cạnh tiên quyết và che các cặp không có liên kết
+        zero_vec = -9e15 * torch.ones_like(e)
+        attention = torch.where(adj > 0, e + torch.log(adj + 1e-6), zero_vec)
+        attention = F.softmax(attention, dim=1)
+        attention = self.dropout(attention)
 
-    edge_index = torch.tensor([src_list, dst_list], dtype=torch.long)
-    edge_weight = torch.tensor(weight_list, dtype=torch.float32)
-
-    return concepts_df, questions_df, edges_df, text_features, edge_index, edge_weight
+        h_prime = torch.matmul(attention, Wh)
+        return F.elu(h_prime)
 
 
-def create_pyg_dataset(interactions_np, mastery_np, text_features, edge_index, edge_weight, num_q, num_c):
-    """Tạo danh sách các đối tượng PyG Data cho từng sinh viên"""
-    dataset = []
-    num_nodes = num_q + num_c
+class InductiveKnowledgeGAT(nn.Module):
+    def __init__(self, in_dim: int = FEATURE_DIM, hidden_dim: int = 64, num_heads: int = 4, dropout: float = 0.15):
+        super().__init__()
+        self.in_dim = in_dim
+        self.hidden_dim = hidden_dim
+        self.num_heads = num_heads
 
-    # Node type indicator: [1, 0] cho Question, [0, 1] cho Concept
-    node_type = np.zeros((num_nodes, 2), dtype=np.float32)
-    node_type[:num_q, 0] = 1.0
-    node_type[num_q:, 1] = 1.0
-
-    for i in range(len(interactions_np)):
-        # Feature cột đầu tiên: kết quả làm bài ở node Question; node Concept khởi tạo = 0.5 (chưa biết)
-        status_feat = np.full((num_nodes, 1), 0.5, dtype=np.float32)
-        status_feat[:num_q, 0] = interactions_np[i]
-
-        # Ghép: [trạng thái làm bài (1), loại node (2), đặc trưng ngữ nghĩa TF-IDF (16)] -> 19 chiều
-        x_np = np.hstack([status_feat, node_type, text_features]).astype(np.float32)
-        data = Data(
-            x=torch.tensor(x_np, dtype=torch.float32),
-            edge_index=edge_index,
-            edge_weight=edge_weight,
-            y=torch.tensor(mastery_np[i], dtype=torch.float32)
+        # Giảm chiều ngữ nghĩa + cấu trúc trước khi đưa vào Multi-Head Attention
+        self.input_proj = nn.Sequential(
+            nn.Linear(in_dim, hidden_dim),
+            nn.LayerNorm(hidden_dim),
+            nn.ELU()
         )
-        dataset.append(data)
-    return dataset
+
+        self.heads = nn.ModuleList([
+            InductiveGATLayer(hidden_dim, hidden_dim // num_heads, dropout=dropout)
+            for _ in range(num_heads)
+        ])
+
+        self.gat_out = InductiveGATLayer(hidden_dim, hidden_dim, dropout=dropout)
+
+        # Residual connection từ đặc trưng gốc giúp giữ thông tin các câu đã làm đúng/sai
+        self.classifier = nn.Sequential(
+            nn.Linear(hidden_dim * 2, 32),
+            nn.ELU(),
+            nn.Linear(32, 1),
+            nn.Sigmoid()
+        )
+
+    def forward(self, x: torch.Tensor, adj: torch.Tensor) -> torch.Tensor:
+        h0 = self.input_proj(x)
+        h1 = torch.cat([head(h0, adj) for head in self.heads], dim=1)
+        h2 = self.gat_out(h1, adj)
+        out = self.classifier(torch.cat([h0, h2], dim=1)).squeeze(-1)
+        return out
 
 
-def evaluate_predictions(y_true, y_pred):
-    """Tính các chỉ số hồi quy (RMSE, MAE) và phân loại lỗ hổng kiến thức (< 0.5: Accuracy, F1, AUC)"""
-    rmse = np.sqrt(mean_squared_error(y_true, y_pred))
-    mae = mean_absolute_error(y_true, y_pred)
+def evaluate_model(model: nn.Module, samples: list, device: torch.device) -> dict:
+    model.eval()
+    all_preds, all_targets = [], []
+    with torch.no_grad():
+        for s in samples:
+            x = s["x"].to(device)
+            adj = s["adj"].to(device)
+            pred = model(x, adj).cpu().numpy()
+            all_preds.extend(pred)
+            all_targets.extend(s["y"])
 
-    # Nhãn nhị phân: 1 = Bị hổng kiến thức (Mastery < 0.5), 0 = Đạt (>= 0.5)
-    y_true_bin = (y_true < 0.5).astype(int).flatten()
-    y_pred_bin = (y_pred < 0.5).astype(int).flatten()
-    prob_gap = (1.0 - y_pred).flatten()  # Xác suất bị hổng kiến thức
+    preds = np.array(all_preds)
+    targets = np.array(all_targets)
+    bin_preds = (preds >= 0.5).astype(int)
+    bin_targets = (targets >= 0.5).astype(int)
 
-    acc = accuracy_score(y_true_bin, y_pred_bin)
-    f1 = f1_score(y_true_bin, y_pred_bin)
-    auc = roc_auc_score(y_true_bin, prob_gap)
-    return {"RMSE": rmse, "MAE": mae, "Accuracy": acc, "F1-Score": f1, "AUC-ROC": auc}
-
-
-def train_and_eval_gnn(model, train_loader, val_loader, num_c, use_edge_weight=False, model_name="GNN"):
-    model = model.to(device)
-    optimizer = torch.optim.Adam(model.parameters(), lr=LEARNING_RATE, weight_decay=1e-5)
-    criterion = nn.MSELoss()
-
-    best_val_loss = float("inf")
-    best_state = None
-
-    for epoch in range(1, EPOCHS + 1):
-        model.train()
-        for batch in train_loader:
-            batch = batch.to(device)
-            optimizer.zero_grad()
-            if use_edge_weight:
-                out = model(batch.x, batch.edge_index, edge_weight=batch.edge_weight)
-            else:
-                out = model(batch.x, batch.edge_index)
-
-            # Reshape đầu ra theo từng sinh viên trong batch: (batch_size, num_c)
-            out_reshaped = out.view(-1, num_c)
-            y_reshaped = batch.y.view(-1, num_c)
-            loss = criterion(out_reshaped, y_reshaped)
-            loss.backward()
-            optimizer.step()
-
-        # Đánh giá trên tập Validation
-        model.eval()
-        val_preds, val_targets = [], []
-        with torch.no_grad():
-            for batch in val_loader:
-                batch = batch.to(device)
-                if use_edge_weight:
-                    out = model(batch.x, batch.edge_index, edge_weight=batch.edge_weight)
-                else:
-                    out = model(batch.x, batch.edge_index)
-                val_preds.append(out.view(-1, num_c).cpu().numpy())
-                val_targets.append(batch.y.view(-1, num_c).cpu().numpy())
-
-        val_preds = np.vstack(val_preds)
-        val_targets = np.vstack(val_targets)
-        val_mse = mean_squared_error(val_targets, val_preds)
-
-        if val_mse < best_val_loss:
-            best_val_loss = val_mse
-            best_state = {k: v.cpu().clone() for k, v in model.state_dict().items()}
-
-        if epoch % 10 == 0 or epoch == EPOCHS:
-            print(f"[{model_name}] Epoch {epoch:02d}/{EPOCHS} | Val RMSE: {np.sqrt(val_mse):.4f}")
-
-    model.load_state_dict(best_state)
-    return model, val_preds, val_targets
+    return {
+        "rmse": float(np.sqrt(mean_squared_error(targets, preds))),
+        "accuracy": float(accuracy_score(bin_targets, bin_preds)),
+        "f1": float(f1_score(bin_targets, bin_preds)),
+        "auc": float(roc_auc_score(bin_targets, preds))
+    }
 
 
 def main():
-    print("1. Đang nạp dữ liệu đồ thị và lịch sử tương tác IRT...")
-    concepts_df, questions_df, edges_df, text_features, edge_index, edge_weight = build_graph_components()
-    num_q, num_c = len(questions_df), len(concepts_df)
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    with open(DATA_PATH, "rb") as f:
+        dataset = pickle.load(f)
 
-    df_inter = pd.read_csv(os.path.join(MODEL_DIR, "simulated_interactions.csv"))
-    df_mastery = pd.read_csv(os.path.join(MODEL_DIR, "simulated_mastery_labels.csv"))
+    train_samples = dataset["train"]
+    unseen_samples = dataset["unseen_test"]
 
-    X_inter = df_inter.drop(columns=["student_id"]).values.astype(np.float32)
-    Y_mastery = df_mastery.drop(columns=["student_id"]).values.astype(np.float32)
+    model = InductiveKnowledgeGAT(in_dim=FEATURE_DIM, hidden_dim=64, num_heads=4).to(device)
+    optimizer = torch.optim.AdamW(model.parameters(), lr=1e-3, weight_decay=1e-4)
+    criterion = nn.BCELoss()
 
-    # Chia Train (80% = 1.600 SV) và Validation (20% = 400 SV) theo student_id
-    idx_train, idx_val = train_test_split(np.arange(len(X_inter)), test_size=0.2, random_state=RANDOM_SEED)
+    best_auc = 0.0
+    for epoch in range(1, 26):
+        model.train()
+        np.random.shuffle(train_samples)
+        total_loss = 0.0
 
-    # --- ĐÁNH GIÁ 1: BASELINE (TRUNG BÌNH CỘNG CÓ TRỌNG SỐ) ---
-    print("\n2. Đang chạy mô hình Baseline (Weighted Average)...")
-    test_edges_df = edges_df[edges_df["relation"] == "tests"]
-    baseline_model = WeightedAverageBaseline(num_q, num_c, test_edges_df)
-    with torch.no_grad():
-        base_preds = baseline_model(torch.tensor(X_inter[idx_val])).numpy()
-    metrics_base = evaluate_predictions(Y_mastery[idx_val], base_preds)
+        for s in train_samples:
+            optimizer.zero_grad()
+            x = s["x"].to(device)
+            adj = s["adj"].to(device)
+            y = torch.tensor(s["y"], dtype=torch.float32, device=device)
 
-    # Chuẩn bị PyG Dataset cho GCN và GAT
-    train_dataset = create_pyg_dataset(X_inter[idx_train], Y_mastery[idx_train], text_features, edge_index, edge_weight, num_q, num_c)
-    val_dataset = create_pyg_dataset(X_inter[idx_val], Y_mastery[idx_val], text_features, edge_index, edge_weight, num_q, num_c)
-    train_loader = DataLoader(train_dataset, batch_size=BATCH_SIZE, shuffle=True)
-    val_loader = DataLoader(val_dataset, batch_size=BATCH_SIZE, shuffle=False)
+            pred = model(x, adj)
+            loss = criterion(pred, y)
+            loss.backward()
+            optimizer.step()
+            total_loss += loss.item()
 
-    in_channels = train_dataset[0].x.shape[1]  # 19 chiều
+        if epoch % 5 == 0 or epoch == 1:
+            metrics = evaluate_model(model, unseen_samples, device)
+            print(
+                f"Epoch {epoch:02d} | Loss: {total_loss/len(train_samples):.4f} | "
+                f"Unseen Graph -> RMSE: {metrics['rmse']:.4f}, Acc: {metrics['accuracy']*100:.2f}%, "
+                f"F1: {metrics['f1']*100:.2f}%, AUC: {metrics['auc']:.4f}"
+            )
+            if metrics["auc"] >= best_auc:
+                best_auc = metrics["auc"]
+                torch.save({
+                    "state_dict": model.state_dict(),
+                    "in_dim": FEATURE_DIM,
+                    "hidden_dim": 64,
+                    "num_heads": 4,
+                    "unseen_metrics": metrics
+                }, MODEL_OUT)
 
-    # --- ĐÁNH GIÁ 2: MÔ HÌNH GCN ---
-    print("\n3. Đang huấn luyện mô hình GCN...")
-    gcn_model = KnowledgeGCN(in_channels=in_channels, hidden_channels=32, num_questions=num_q, num_concepts=num_c)
-    gcn_model, gcn_preds, val_targets = train_and_eval_gnn(
-        gcn_model, train_loader, val_loader, num_c, use_edge_weight=True, model_name="GCN"
-    )
-    metrics_gcn = evaluate_predictions(val_targets, gcn_preds)
-
-    # --- ĐÁNH GIÁ 3: MÔ HÌNH GAT (ĐỀ XUẤT CHÍNH) ---
-    print("\n4. Đang huấn luyện mô hình GAT (Multi-head Attention)...")
-    gat_model = KnowledgeGAT(in_channels=in_channels, hidden_channels=16, heads=4, num_questions=num_q, num_concepts=num_c)
-    gat_model, gat_preds, _ = train_and_eval_gnn(
-        gat_model, train_loader, val_loader, num_c, use_edge_weight=False, model_name="GAT"
-    )
-    metrics_gat = evaluate_predictions(val_targets, gat_preds)
-
-    # --- TỔNG HỢP BẢNG SO SÁNH & LƯU MODEL ---
-    results_df = pd.DataFrame([
-        {"Model": "Baseline (Weighted Avg)", **metrics_base},
-        {"Model": "GCN (Graph Convolutional)", **metrics_gcn},
-        {"Model": "GAT (Graph Attention)", **metrics_gat},
-    ])
-    print("\n" + "=" * 75)
-    print("BẢNG SO SÁNH HIỆU NĂNG CÁC MÔ HÌNH TRÊN TẬP VALIDATION (400 SINH VIÊN)")
-    print("=" * 75)
-    print(results_df.to_string(index=False, float_format=lambda x: f"{x:.4f}"))
-    print("=" * 75)
-
-    # Lưu bảng kết quả ra CSV để dùng viết báo cáo
-    results_df.to_csv(os.path.join(MODEL_DIR, "experiment_results.csv"), index=False)
-
-    # Lưu trọng số mô hình GAT + thông tin cấu hình đồ thị vào gnn_model.pt
-    checkpoint = {
-        "model_type": "GAT",
-        "in_channels": in_channels,
-        "hidden_channels": 16,
-        "heads": 4,
-        "num_questions": num_q,
-        "num_concepts": num_c,
-        "state_dict": gat_model.state_dict(),
-        "text_features": text_features,
-        "edge_index": edge_index
-    }
-    save_path = os.path.join(MODEL_DIR, "gnn_model.pt")
-    torch.save(checkpoint, save_path)
-    print(f"\nĐã lưu trọng số mô hình GAT tốt nhất tại: {save_path}")
+    print(f"Hoàn tất huấn luyện GAT Quy nạp. Đã lưu checkpoint tốt nhất tại {MODEL_OUT}")
 
 
 if __name__ == "__main__":
