@@ -7,5 +7,8 @@ networkx
 pyvis
 streamlit
 python-pptx
+python-docx
 PyMuPDF
 streamlit-pdf
+sentence-transformers
+google-genai
