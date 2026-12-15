@@ -164,26 +164,11 @@ def build_knowledge_graph_html(
     edges: list[dict[str, Any]] | None = None,
     questions: list[dict[str, Any]] | None = None,
 ) -> str:
-    concepts, edges, questions = _data(concepts, edges, questions)
+    concepts, edges, _ = _data(concepts, edges, questions)
     if selected_chapter != "Tất cả":
         concepts = [concept for concept in concepts if concept.get("chapter", "") == selected_chapter]
     valid_concepts = {concept["concept_id"] for concept in concepts}
     concepts_by_id = {concept["concept_id"]: concept for concept in concepts}
-    q_status = {
-        item["question_id"]: ("Đúng" if item.get("is_correct") else "Sai")
-        for item in (grade_details or [])
-    }
-    question_ids_by_concept: dict[str, list[str]] = {}
-    incoming: dict[str, list[str]] = {}
-    outgoing: dict[str, list[str]] = {}
-    for edge in edges:
-        edge_type = _edge_type(edge)
-        source, target = edge.get("source_id"), edge.get("target_id")
-        if edge_type in {"tests", "question_concept"}:
-            question_ids_by_concept.setdefault(target, []).append(source)
-        elif edge_type == "prerequisite":
-            incoming.setdefault(target, []).append(source)
-            outgoing.setdefault(source, []).append(target)
 
     net = Network(
         height="620px",
@@ -211,34 +196,14 @@ def build_knowledge_graph_html(
     }
     """)
 
-    question_map = {question["question_id"]: question for question in questions}
     for concept_id, concept in concepts_by_id.items():
         name = _concept_name(concept)
         score = float(mastery_scores.get(concept_id, 0.5))
-        background, border, status = get_node_style(score)
-        linked_questions = question_ids_by_concept.get(concept_id, [])
-        answered_right = [qid for qid in linked_questions if q_status.get(qid) == "Đúng"]
-        answered_wrong = [qid for qid in linked_questions if q_status.get(qid) == "Sai"]
-        not_answered = [
-            qid for qid in linked_questions if qid not in q_status and qid in question_map
-        ]
-        bloom = concept.get("bloom_required", "N/A")
-        source_refs = _sources(concept, questions, concept_id, edges)
-        source_text = "\n".join(source_refs[:3]) if source_refs else "Chưa có trích dẫn học liệu."
-        tooltip = (
-            f"{concept_id}: {name}\n"
-            f"Chương: {concept.get('chapter', '')}\n"
-            f"Bloom yêu cầu: {bloom}\n"
-            f"Thành thạo: {score:.0%} — {status}\n"
-            f"Câu đúng: {len(answered_right)} | Sai: {len(answered_wrong)} | Chưa làm: {len(not_answered)}\n"
-            f"Tiên quyết: {', '.join(incoming.get(concept_id, [])) or 'Không có'}\n"
-            f"Mở khóa: {', '.join(outgoing.get(concept_id, [])) or 'Không có'}\n"
-            f"Nguồn: {source_text}"
-        )
+        background, border, _ = get_node_style(score)
         net.add_node(
             concept_id,
             label=f"{concept_id}: {shorten_name(name)}\n({score:.0%})",
-            title=escape(tooltip),
+            title=escape(name),
             color={
                 "background": background,
                 "border": border,
