@@ -798,63 +798,49 @@ with tab_route:
     if scores is None:
         st.info("Chưa có dữ liệu chẩn đoán để đề xuất lộ trình.")
     else:
-        threshold = float(st.radio(
-            "Phạm vi ôn tập",
-            [0.5, 0.75],
-            format_func=lambda value: "Chỉ lỗ hổng (<50%)" if value == 0.5 else "Lỗ hổng và củng cố (<75%)",
-            horizontal=True,
-        ))
         subject_concepts = cast(list[Concept], subject["concepts"])
         concepts = [
             concept for concept in subject_concepts
-            if scores.get(concept["concept_id"], 0.5) < threshold
+            if scores.get(concept["concept_id"], 0.5) < 0.5
         ]
-        grade_result = cast(dict[str, Any] | None, st.session_state.grade_result)
-        explanations = generate_concept_explanations(
-            scores,
-            st.session_state.loaded_history_details
-            if st.session_state.loaded_history_details is not None
-            else (grade_result or {}).get("details", []),
-            st.session_state.quiz_questions,
-            subject_id=subject["subject_id"],
-            concepts=subject["concepts"],
-            edges=subject["edges"],
-            questions=subject["questions"],
-        )
         if not concepts:
-            st.success("Không có khái niệm cần ôn tập trong phạm vi đã chọn.")
-        for step, concept in enumerate(concepts, start=1):
-            explanation = explanations[concept["concept_id"]]
-            with st.container(border=True):
-                st.markdown(f"### Bước {step:02d}: {concept['concept_id']} · {explanation['concept_name']}")
-                st.caption(
-                    f"{concept.get('chapter', '')} · Bloom yêu cầu {explanation['bloom_required']} · "
-                    f"Thành thạo {explanation['score']:.0%}"
+            st.success("Không có lỗ hổng kiến thức cần ôn tập.")
+        for concept in concepts:
+            references = cast(
+                list[dict[str, Any]],
+                concept.get("doc_references", []),
+            )
+            locations = []
+            for reference in references:
+                pages = str(reference.get("pages") or reference.get("page") or "").strip()
+                if not pages:
+                    continue
+                filename = str(reference.get("file") or "").strip()
+                source_type = str(reference.get("source_type") or "").casefold()
+                if source_type == "slide":
+                    label = filename or "Slide"
+                elif source_type in {"textbook", "book"}:
+                    label = filename or "Giáo trình"
+                else:
+                    label = filename or "Tài liệu"
+                location = (
+                    f"{label} — {pages}"
+                    if pages.casefold().startswith("slide")
+                    else f"{label} — trang {pages}"
                 )
-                st.progress(max(0.0, min(1.0, explanation["score"])))
-                for reason in explanation["reasons"]:
-                    st.markdown(f"- {reason}")
-                linked = [
-                    question                     for question in cast(list[Question], subject["questions"])
-                    if any(
-                        edge["source_id"] == question["question_id"]
-                        and edge["target_id"] == concept["concept_id"]
-                        and edge.get("relation", edge.get("edge_type")) in {"tests", "question_concept"}
-                        for edge in cast(list[Edge], subject["edges"])
-                    )
-                ]
-                if linked:
-                    with st.expander("Câu hỏi tự kiểm tra"):
-                        for question in linked[:3]:
-                            st.markdown(
-                                f"**{question['question_id']} · Bloom {question.get('bloom_level', '—')}:** "
-                                f"{question.get('content', question.get('question_text', ''))}"
-                            )
-                            if question.get("source_snippet"):
-                                st.caption(
-                                    f"Nguồn · Trang/slide {question.get('source_page') or 'N/A'}: "
-                                    f"{question['source_snippet']}"
-                                )
+                if location not in locations:
+                    locations.append(location)
+            with st.container(border=True):
+                name = str(
+                    concept.get("concept_name")
+                    or concept.get("name")
+                    or concept["concept_id"]
+                )
+                st.markdown(f"**{name}**")
+                if locations:
+                    st.caption("Xem lại: " + " · ".join(locations))
+                else:
+                    st.caption("Chưa có thông tin trang trong slide/giáo trình.")
 
 with tab_history:
     history = _history_for_user_and_subject()
