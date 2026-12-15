@@ -166,6 +166,8 @@ def init_db(db_path: str = DB_PATH) -> None:
                 chapter TEXT NOT NULL DEFAULT '',
                 bloom_required INTEGER NOT NULL DEFAULT 2,
                 doc_references_json TEXT NOT NULL DEFAULT '[]',
+                source_sections_json TEXT NOT NULL DEFAULT '[]',
+                source_pages_json TEXT NOT NULL DEFAULT '[]',
                 PRIMARY KEY (concept_id, subject_id),
                 FOREIGN KEY (subject_id) REFERENCES subjects(subject_id) ON DELETE CASCADE
             );
@@ -273,6 +275,8 @@ def init_db(db_path: str = DB_PATH) -> None:
         _ensure_column(
             conn, "concepts", "doc_references_json", "TEXT NOT NULL DEFAULT '[]'"
         )
+        _ensure_column(conn, "concepts", "source_sections_json", "TEXT NOT NULL DEFAULT '[]'")
+        _ensure_column(conn, "concepts", "source_pages_json", "TEXT NOT NULL DEFAULT '[]'")
         _ensure_column(
             conn, "questions", "difficulty", "TEXT NOT NULL DEFAULT 'Thông hiểu'"
         )
@@ -430,14 +434,17 @@ def save_subject_knowledge_graph(
                 conn.execute(
                     """INSERT INTO concepts
                        (concept_id, subject_id, name, description, chapter,
-                        bloom_required, doc_references_json)
-                       VALUES (?, ?, ?, ?, ?, ?, ?)""",
+                        bloom_required, doc_references_json,
+                        source_sections_json, source_pages_json)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                     (
                         concept["concept_id"], subject_id,
                         concept.get("name", concept["concept_id"]),
                         concept.get("description", ""), concept.get("chapter", ""),
                         int(concept.get("bloom_required", 2)),
                         json.dumps(concept.get("doc_references", []), ensure_ascii=False),
+                        json.dumps(concept.get("source_sections", []), ensure_ascii=False),
+                        json.dumps(concept.get("source_pages", []), ensure_ascii=False),
                     ),
                 )
 
@@ -549,10 +556,12 @@ def get_subject_bundle(
                 **dict(row),
                 "concept_name": row["name"],
                 "doc_references": _json_value(row["doc_references_json"], []),
+                "source_sections": _json_value(row["source_sections_json"], []),
+                "source_pages": _json_value(row["source_pages_json"], []),
             }
             for row in conn.execute(
                 """SELECT concept_id, name, description, chapter, bloom_required,
-                          doc_references_json
+                          doc_references_json, source_sections_json, source_pages_json
                    FROM concepts WHERE subject_id = ? ORDER BY rowid""",
                 (subject_id,),
             ).fetchall()

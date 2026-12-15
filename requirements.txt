@@ -12,3 +12,4 @@ PyMuPDF
 streamlit-pdf
 sentence-transformers
 google-genai
+openai

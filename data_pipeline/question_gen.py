@@ -3,6 +3,7 @@ import os
 import random
 import re
 import time
+from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from openai import OpenAI
@@ -17,6 +18,27 @@ except ImportError:
 from database import create_subject, init_db, save_subject_knowledge_graph
 from doc_ingestion import enforce_dag_prerequisites, parse_uploaded_files
 from test_evaluator import TestQualityEvaluator
+
+
+def _load_local_env() -> None:
+    """Load provider keys from the project-root .env without overriding the process environment."""
+    env_path = Path(__file__).resolve().parent.parent / ".env"
+    if not env_path.is_file():
+        return
+    for raw_line in env_path.read_text(encoding="utf-8").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        key = key.strip()
+        if key not in {"GROQ_API_KEY", "GEMINI_API_KEY"}:
+            continue
+        value = value.strip().strip('"').strip("'")
+        if value:
+            os.environ.setdefault(key, value)
+
+
+_load_local_env()
 
 
 def _clean_json_text(raw_text: str) -> str:

@@ -14,6 +14,7 @@ if ROOT_DIR not in sys.path:
 
 import data_pipeline.database as db
 from web_app.graph_viz import (
+    build_draft_concept_graph_html,
     build_knowledge_graph_html,
     generate_concept_explanations,
 )
@@ -365,6 +366,22 @@ def _render_quality_report(subject: Subject) -> None:
             for warning in warnings:
                 st.warning(warning)
 
+    graph_tab = st.tabs(["Đồ thị concepts & edges"])[0]
+    with graph_tab:
+        concepts = cast(list[Concept], subject.get("concepts", []))
+        edges = cast(list[Edge], subject.get("edges", []))
+        if not concepts:
+            st.info("Môn học này chưa có concepts để vẽ đồ thị.")
+        else:
+            prerequisite_count = sum(edge.get("edge_type", edge.get("relation")) == "prerequisite" for edge in edges)
+            question_edge_count = sum(edge.get("edge_type", edge.get("relation")) in {"question_concept", "tests"} for edge in edges)
+            metric_cols = st.columns(3)
+            metric_cols[0].metric("Concepts", len(concepts))
+            metric_cols[1].metric("Liên kết tiên quyết", prerequisite_count)
+            metric_cols[2].metric("Liên kết câu hỏi", question_edge_count)
+            st.caption("Concept màu xanh; câu hỏi màu cam. Mũi tên xám là quan hệ tiên quyết, mũi tên nét đứt cam nối câu hỏi với concept được kiểm tra. Rê chuột lên nút để xem chi tiết.")
+            graph_html = build_draft_concept_graph_html(concepts, edges, cast(list[Question], subject.get("questions", [])))
+            components.html(graph_html, height=640, scrolling=True)
     edited = cast(pd.DataFrame | None, st.session_state.get("quality_edited_questions"))
     if edited is None or st.session_state.get("quality_subject_id") != subject["subject_id"]:
         edited = pd.DataFrame([

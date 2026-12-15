@@ -228,3 +228,91 @@ def build_knowledge_graph_html(
                 title=f"Tiên quyết: {edge['source_id']} → {edge['target_id']}",
             )
     return net.generate_html()
+def build_draft_concept_graph_html(
+    concepts: list[dict[str, Any]],
+    edges: list[dict[str, Any]],
+    questions: list[dict[str, Any]],
+) -> str:
+    """Render a generated draft graph locally without invoking an LLM."""
+    net = Network(
+        height="620px",
+        width="100%",
+        directed=True,
+        bgcolor="#FAFAFA",
+        font_color="#1E1E1E",
+    )
+    net.set_options("""
+    {
+      "physics": {
+        "forceAtlas2Based": {
+          "gravitationalConstant": -70,
+          "centralGravity": 0.015,
+          "springLength": 150,
+          "springConstant": 0.08
+        },
+        "solver": "forceAtlas2Based",
+        "stabilization": {"iterations": 180}
+      },
+      "interaction": {"hover": true, "tooltipDelay": 60, "navigationButtons": true}
+    }
+    """)
+
+    concept_ids = {str(concept.get("concept_id")) for concept in concepts}
+    question_map = {str(question.get("question_id")): question for question in questions}
+    linked_question_ids = {
+        str(edge.get("source_id"))
+        for edge in edges
+        if _edge_type(edge) in {"tests", "question_concept"}
+        and str(edge.get("target_id")) in concept_ids
+        and str(edge.get("source_id")) in question_map
+    }
+    for concept in concepts:
+        concept_id = str(concept.get("concept_id", ""))
+        name = _concept_name(concept)
+        description = str(concept.get("description", ""))
+        net.add_node(
+            concept_id,
+            label=f"{concept_id}: {shorten_name(name)}",
+            title=escape(name + ("\n" + description if description else "")),
+            color={"background": "#DCEBFA", "border": "#3478B8"},
+            shape="dot",
+            size=25,
+            font={"size": 14, "face": "Arial", "bold": True},
+        )
+
+    for question_id in linked_question_ids:
+        question = question_map[question_id]
+        label = str(question.get("content", question.get("question_text", question_id)))
+        net.add_node(
+            question_id,
+            label=f"{question_id}: {shorten_name(label, 32)}",
+            title=escape(label),
+            color={"background": "#FCE8D5", "border": "#D9822B"},
+            shape="box",
+            size=18,
+            font={"size": 11, "face": "Arial"},
+        )
+
+    for edge in edges:
+        source = str(edge.get("source_id", ""))
+        target = str(edge.get("target_id", ""))
+        edge_type = _edge_type(edge)
+        if edge_type == "prerequisite" and source in concept_ids and target in concept_ids:
+            net.add_edge(
+                source,
+                target,
+                arrows="to",
+                color={"color": "#718096", "highlight": "#2C3E50"},
+                title="Quan hệ tiên quyết",
+                label="tiên quyết",
+            )
+        elif edge_type in {"tests", "question_concept"} and source in linked_question_ids and target in concept_ids:
+            net.add_edge(
+                source,
+                target,
+                arrows="to",
+                color={"color": "#D9822B", "highlight": "#A85D15"},
+                dashes=True,
+                title="Câu hỏi kiểm tra khái niệm",
+            )
+    return net.generate_html()
