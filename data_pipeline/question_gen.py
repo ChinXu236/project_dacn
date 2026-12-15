@@ -5,8 +5,14 @@ import re
 import time
 from typing import Any, Dict, List, Optional
 
-from google import genai
-from google.genai import types
+from openai import OpenAI
+
+try:
+    from google import genai
+    from google.genai import types
+except ImportError:
+    genai = None
+    types = None
 
 from database import create_subject, init_db, save_subject_knowledge_graph
 from doc_ingestion import enforce_dag_prerequisites, parse_uploaded_files
@@ -29,7 +35,7 @@ def _tokenize_words(s: str) -> List[str]:
     return re.findall(r"\w+", _norm(s))
 
 
-def _sample_chunks(chunks: List[Dict[str, Any]], n: int = 60) -> List[Dict[str, Any]]:
+def _sample_chunks(chunks: List[Dict[str, Any]], n: int = 25) -> List[Dict[str, Any]]:
     """Lấy mẫu đều trên toàn bộ chiều dài tài liệu thay vì chỉ cắt các trang đầu."""
     if len(chunks) <= n:
         return chunks
@@ -108,57 +114,140 @@ class SubjectKnowledgePipeline:
     def __init__(
         self,
         api_key: Optional[str] = None,
-        model_name: str = "gemini-3-flash-preview",
+        groq_api_key: Optional[str] = None,
+        gemini_api_key: Optional[str] = None,
+        model_name: str = "llama-3.3-70b-versatile",
         fallback_models: Optional[List[str]] = None,
         seed: int = 42,
     ):
-        key = api_key or os.getenv("GEMINI_API_KEY", "")
-        if not key:
-            raise ValueError("Thiếu GEMINI_API_KEY. Hãy truyền api_key hoặc đặt biến môi trường GEMINI_API_KEY.")
-        # Giới hạn timeout 25 giây mỗi request để không bao giờ bị treo chờ phản hồi
-        self.client = genai.Client(api_key=key, http_options={"timeout": 25000})
+        # Tự động nhận diện loại key nếu giao diện truyền qua tham số api_key chung
+        raw_key = (api_key or "").strip()
+        detected_groq = raw_key if raw_key.startswith("gsk_") else ""
+        detected_gemini = raw_key if raw_key and not raw_key.startswith("gsk_") else ""
+
+        self.groq_key = (groq_api_key or detected_groq or os.getenv("GROQ_API_KEY", "")).strip()
+        self.gemini_key = (gemini_api_key or detected_gemini or os.getenv("GEMINI_API_KEY", "")).strip()
+
+        if not self.groq_key and not self.gemini_key:
+            raise ValueError(
+                "Thiếu khóa API (GROQ_API_KEY hoặc GEMINI_API_KEY). "
+                "Hãy truyền api_key hoặc đặt biến môi trường GROQ_API_KEY / GEMINI_API_KEY."
+            )
+
+        self.groq_client = (
+            OpenAI(
+                base_url="https://api.groq.com/openai/v1",
+                api_key=self.groq_key,
+                timeout=30.0,
+            )
+            if self.groq_key
+            else None
+        )
+
+        self.gemini_client = (
+            genai.Client(api_key=self.gemini_key, http_options={"timeout": 30000})
+            if (self.gemini_key and genai is not None)
+            else None
+        )
+
         self.model_name = model_name
-        raw_fallbacks = fallback_models or [
-            model_name,
-            "gemini-2.5-flash-lite",
-            "gemini-3.5-flash-lite",
-            "gemini-2.0-flash",
-        ]
+        default_chain: List[str] = []
+        if self.groq_client:
+            try:
+                avail = [
+                    m.id
+                    for m in self.groq_client.models.list().data
+                    if not any(
+                        bad in m.id.lower()
+                        for bad in ["whisper", "guard", "tts", "embed", "orpheus", "safeguard"]
+                    )
+                ]
+                preferred = [
+                    model_name,
+                    "llama-3.3-70b-versatile",
+                    "meta-llama/llama-4-scout-17b-16e-instruct",
+                    "meta-llama/llama-4-maverick-17b-128e-instruct",
+                    "qwen/qwen3-32b",
+                    "openai/gpt-oss-120b",
+                    "openai/gpt-oss-20b",
+                ]
+                ordered = [m for m in preferred if m in avail] + [m for m in avail if m not in preferred]
+                default_chain.extend(f"groq:{m}" for m in ordered[:4])
+            except Exception:
+                default_chain.extend([
+                    "groq:llama-3.3-70b-versatile",
+                    "groq:openai/gpt-oss-20b",
+                ])
+
+        if self.gemini_client:
+            default_chain.extend([
+                "gemini:gemini-2.5-flash-lite",
+                "gemini:gemini-2.0-flash",
+            ])
+
+        raw_fallbacks = fallback_models or default_chain
         self.fallback_models = list(dict.fromkeys(raw_fallbacks))
         self.evaluator = TestQualityEvaluator()
         self.rng = random.Random(seed)
 
     def _generate_json(self, prompt: str, retries: int = 1) -> Any:
-        last_err = None
-        for current_model in self.fallback_models:
+        errors: List[str] = []
+        for entry in self.fallback_models:
+            if ":" in entry:
+                provider, current_model = entry.split(":", 1)
+            else:
+                provider = "groq" if self.groq_client else "gemini"
+                current_model = entry
+
             for _ in range(retries):
                 try:
-                    print(f"   -> Đang gọi {current_model}...")
-                    response = self.client.models.generate_content(
-                        model=current_model,
-                        contents=prompt,
-                        config=types.GenerateContentConfig(
-                            response_mime_type="application/json",
+                    print(f"   -> Đang gọi [{provider.upper()}] {current_model}...")
+                    if provider == "groq" and self.groq_client:
+                        response = self.groq_client.chat.completions.create(
+                            model=current_model,
+                            messages=[
+                                {
+                                    "role": "system",
+                                    "content": "Bạn là trợ lý học thuật chuyên xuất dữ liệu JSON thuần túy, chính xác và đầy đủ.",
+                                },
+                                {"role": "user", "content": prompt},
+                            ],
+                            response_format={"type": "json_object"},
                             temperature=0.3,
-                        ),
-                    )
-                    return json.loads(_clean_json_text(response.text))
+                        )
+                        raw_text = response.choices[0].message.content or ""
+                        return json.loads(_clean_json_text(raw_text))
+
+                    if provider == "gemini" and self.gemini_client and types is not None:
+                        response = self.gemini_client.models.generate_content(
+                            model=current_model,
+                            contents=prompt,
+                            config=types.GenerateContentConfig(
+                                response_mime_type="application/json",
+                                temperature=0.3,
+                            ),
+                        )
+                        return json.loads(_clean_json_text(response.text))
+
                 except Exception as exc:
-                    last_err = exc
-                    print(f"   [Chuyển model] {current_model} tạm bận/lỗi ({str(exc)[:80]}), thử model tiếp theo...")
+                    err_msg = f"{current_model}: {str(exc)[:140]}"
+                    errors.append(err_msg)
+                    print(f"   [Chuyển model] {err_msg}")
+                    time.sleep(1.5)
                     break
-        raise RuntimeError(f"Gọi LLM thất bại trên tất cả model {self.fallback_models}: {last_err}")
+
+        raise RuntimeError(f"Gọi LLM thất bại trên tất cả model: {' | '.join(errors)}")
 
     def extract_concepts_and_prerequisites(
         self,
         subject_name: str,
         chunks: List[Dict[str, Any]],
-        max_concepts: int = 20,
+        max_concepts: int = 16,
     ) -> tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
         """Trích xuất danh sách khái niệm phủ đều toàn bộ tài liệu và cạnh tiên quyết DAG."""
-        sampled = _sample_chunks(chunks, n=60)
+        sampled = _sample_chunks(chunks, n=25)
         combined_context = "\n\n".join(
-            f"[{c['file']} - Trang/Slide {c['page']}]\n{c['text'][:1000]}"
+            f"[{c['file']} - Trang/Slide {c['page']}]\n{c['text'][:450]}"
             for c in sampled
         )
 
@@ -189,6 +278,7 @@ Yêu cầu đầu ra JSON nghiêm ngặt theo cấu trúc:
 Lưu ý:
 - bloom_required: 1 (Nhận biết định nghĩa), 2 (Thông hiểu quy trình), 3 (Vận dụng/Tính toán/Phân tích tình huống).
 - source_id phải là kiến thức nền tảng cần học trước target_id.
+- Đảm bảo đồ thị liên thông thành một mạng lưới thống nhất: mọi khái niệm (đặc biệt là khái niệm nhập môn C01) đều có đường nối đến phần còn lại, tránh tạo ra các cụm nút bị cô lập tách rời.
 
 TÀI LIỆU MÔN HỌC:
 {combined_context}
@@ -211,13 +301,13 @@ TÀI LIỆU MÔN HỌC:
             matched_snippet = ""
             for ch in chunks:
                 if ch["file"] == src_file and str(ch["page"]) == src_page:
-                    matched_snippet = ch["text"][:900]
+                    matched_snippet = ch["text"][:650]
                     break
             if not matched_snippet and chunks:
                 fallback_ch = sampled[min(idx - 1, len(sampled) - 1)]
                 src_file = fallback_ch["file"]
                 src_page = str(fallback_ch["page"])
-                matched_snippet = fallback_ch["text"][:900]
+                matched_snippet = fallback_ch["text"][:650]
 
             concepts.append({
                 "concept_id": cid,
@@ -263,7 +353,7 @@ TÀI LIỆU MÔN HỌC:
         concept_context = "\n\n".join(
             f"- {c['concept_id']} ({c['name']}): {c['description']}\n"
             f"  Học liệu gốc ({c['doc_references'][0]['file']} - {c['doc_references'][0]['pages']}): "
-            f"{c['doc_references'][0]['snippet']}"
+            f"{c['doc_references'][0]['snippet'][:550]}"
             for c in target_concepts
         )
 
@@ -391,6 +481,8 @@ Trả về JSON theo cấu trúc:
 
         batch_size = 4
         for i in range(0, len(concepts), batch_size):
+            if i > 0:
+                time.sleep(2.0)  # Giãn nhịp 2 giây giữa các lô để tránh vượt trần token/phút của gói miễn phí
             concept_group = concepts[i : i + batch_size]
             batch_q_count = len(concept_group) * questions_per_concept
             b_qs, b_edges, b_unver = self._generate_questions_batch(
@@ -416,6 +508,7 @@ Trả về JSON theo cấu trúc:
                 break
 
             if report["missing_concepts"]:
+                time.sleep(2.0)
                 missing_objs = [c for c in concepts if c["concept_id"] in report["missing_concepts"]]
                 extra_qs, extra_edges, extra_unver = self._generate_questions_batch(
                     subject_name=subject_name,
@@ -432,6 +525,7 @@ Trả về JSON theo cấu trúc:
             actual_vandung = report["bloom_distribution"]["actual"]["Van_dung"]
             target_vandung = report["bloom_distribution"]["target"]["Van_dung"]
             if actual_vandung < target_vandung - 0.08:
+                time.sleep(2.0)
                 applied_concepts = [c for c in concepts if c.get("bloom_required", 2) >= 3] or concepts
                 need_more = max(3, int((target_vandung - actual_vandung) * len(questions)) + 2)
                 extra_qs, extra_edges, extra_unver = self._generate_questions_batch(
@@ -487,7 +581,7 @@ if __name__ == "__main__":
     import glob
 
     sample_pdfs = sorted(glob.glob("docs/Slide_Bai[1-2].pdf"))
-    if sample_pdfs and os.getenv("GEMINI_API_KEY"):
+    if sample_pdfs and (os.getenv("GROQ_API_KEY") or os.getenv("GEMINI_API_KEY")):
         pipeline = SubjectKnowledgePipeline()
         summary = pipeline.build_subject_from_files(
             subject_name="Demo Nhập môn QLDA (Bài 1-2)",
@@ -496,4 +590,4 @@ if __name__ == "__main__":
         )
         print(json.dumps(summary, ensure_ascii=False, indent=2))
     else:
-        print("Đặt biến môi trường GEMINI_API_KEY rồi chạy `python data_pipeline/question_gen.py` để test sinh đề tự động.")
+        print("Đặt biến môi trường GROQ_API_KEY (hoặc GEMINI_API_KEY) rồi chạy `python data_pipeline/question_gen.py` để test sinh đề tự động.")
