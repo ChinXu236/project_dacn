@@ -9,9 +9,9 @@ from web_app.mock_ai import load_default_subject
 def get_node_style(score: float) -> tuple[str, str, str]:
     if score < 0.50:
         return "#FF4B4B", "#C0392B", "Lỗ hổng kiến thức (< 50%)"
-    if score < 0.70:
-        return "#FFA500", "#D35400", "Cần củng cố (50% - 69%)"
-    return "#2ECC71", "#27AE60", "Đã nắm vững (≥ 70%)"
+    if score < 0.75:
+        return "#FFA500", "#D35400", "Cần củng cố (50% - 74%)"
+    return "#2ECC71", "#27AE60", "Đã nắm vững (≥ 75%)"
 
 
 def shorten_name(name: str, max_len: int = 24) -> str:
@@ -148,7 +148,7 @@ def generate_concept_explanations(
             "chapter": concept.get("chapter", ""),
             "score": score,
             "bloom_required": bloom,
-            "category": "RED" if score < 0.5 else "YELLOW" if score < 0.7 else "GREEN",
+            "category": "RED" if score < 0.5 else "YELLOW" if score < 0.75 else "GREEN",
             "source_references": citations,
             "reasons": reasons,
         }
