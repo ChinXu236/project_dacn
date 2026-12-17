@@ -40,6 +40,10 @@ def _edge_type(edge: dict[str, Any]) -> str:
     return str(edge.get("relation") or edge.get("edge_type") or "")
 
 
+def _tooltip_text(value: str) -> str:
+    return escape(value).replace("&amp;", "&")
+
+
 def _sources(
     concept: dict[str, Any],
     questions: list[dict[str, Any]],
@@ -68,6 +72,206 @@ def _sources(
     return citations
 
 
+def generate_reinforcement_explanations(
+    grade_details: list[dict[str, Any]] | None,
+    quiz_questions: list[dict[str, Any]] | None,
+    concepts: list[dict[str, Any]],
+    edges: list[dict[str, Any]],
+    questions: list[dict[str, Any]],
+    mastery_scores: dict[str, float] | None = None,
+) -> dict[str, dict[str, Any]]:
+    concept_map = {str(concept["concept_id"]): concept for concept in concepts}
+    question_map = {str(question["question_id"]): question for question in questions}
+    if quiz_questions:
+        for question in quiz_questions:
+            question_id = str(question.get("question_id", ""))
+            if not question_id:
+                continue
+            merged = dict(question_map.get(question_id, {}))
+            merged.update(question)
+            question_map[question_id] = merged
+    order_map = {
+        str(question["question_id"]): index
+        for index, question in enumerate(quiz_questions or [], start=1)
+        if question.get("question_id") is not None
+    }
+    grade_map = {
+        str(item["question_id"]): item
+        for item in (grade_details or [])
+        if item.get("question_id") is not None
+    }
+
+    questions_by_concept: dict[str, list[str]] = {}
+    next_concepts: dict[str, list[str]] = {}
+    prerequisites: dict[str, list[str]] = {}
+    for edge in edges:
+        edge_type = _edge_type(edge)
+        source = str(edge.get("source_id", ""))
+        target = str(edge.get("target_id", ""))
+        if edge_type in {"tests", "question_concept"}:
+            questions_by_concept.setdefault(target, []).append(source)
+        elif edge_type == "prerequisite":
+            next_concepts.setdefault(source, []).append(target)
+            prerequisites.setdefault(target, []).append(source)
+
+    wrong_qids = [
+        qid
+        for qid, detail in grade_map.items()
+        if detail.get("is_correct") is False
+    ]
+    explanations: dict[str, dict[str, Any]] = {}
+
+    for concept_id, concept in concept_map.items():
+        direct_wrong = [
+            qid
+            for qid in questions_by_concept.get(concept_id, [])
+            if qid in wrong_qids
+        ]
+        reasons: list[str] = []
+        study_steps: list[str] = []
+        review_ids: list[str] = []
+
+        for qid in direct_wrong:
+            if concept_id not in review_ids:
+                review_ids.append(concept_id)
+            question_label = (
+                    f"Câu {order_map[qid]} ({qid})"
+                    if qid in order_map else qid
+            )
+            chosen = str(grade_map[qid].get("chosen", "")).strip()
+            question = question_map.get(qid, {})
+            correct = str(question.get("correct_answer", "")).strip()
+            answer_detail = []
+            if chosen:
+                    answer_detail.append(f"đã chọn {chosen}")
+            if correct:
+                    answer_detail.append(f"đáp án đúng {correct}")
+            answer_text = f" — {'; '.join(answer_detail)}" if answer_detail else ""
+
+            reasons.append(
+                    f"{question_label} sai{answer_text}, gắn trực tiếp với "
+                    f"{concept_id} ({_concept_name(concept)})."
+            )
+
+            explanation = str(question.get("explanation", "")).strip()
+            if explanation:
+                    reasons.append(f"Lý do/dự kiến giải thích: {explanation}")
+
+            visited: set[str] = set()
+            pending = list(next_concepts.get(concept_id, []))
+            descendants: list[str] = []
+            while pending:
+                    descendant = pending.pop(0)
+                    if descendant in visited or descendant == concept_id:
+                        continue
+                    visited.add(descendant)
+                    descendants.append(descendant)
+                    pending.extend(next_concepts.get(descendant, []))
+            descendant_names = [
+                    f"{item} ({_concept_name(concept_map[item])})"
+                    for item in descendants if item in concept_map
+            ]
+            if descendant_names:
+                    reasons.append(
+                        "Lỗi có thể ảnh hưởng tới: " + ", ".join(descendant_names) + "."
+                    )
+
+        for source_id, linked_qids in questions_by_concept.items():
+            if source_id == concept_id:
+                    continue
+            inherited_wrong = [
+                    qid for qid in linked_qids
+                    if qid in wrong_qids
+            ]
+            if not inherited_wrong:
+                    continue
+
+            visited: set[str] = set()
+            pending = list(next_concepts.get(source_id, []))
+            while pending:
+                    descendant = pending.pop(0)
+                    if descendant in visited:
+                        continue
+                    visited.add(descendant)
+                    pending.extend(next_concepts.get(descendant, []))
+            if concept_id not in visited:
+                    continue
+
+            source_name = f"{source_id} ({_concept_name(concept_map[source_id])})"
+            if source_id not in review_ids:
+                review_ids.append(source_id)
+            for qid in inherited_wrong:
+                    question_label = (
+                        f"Câu {order_map[qid]} ({qid})"
+                        if qid in order_map else qid
+                    )
+                    reasons.append(
+                        f"{question_label} sai ở node tiền quyết {source_name}, "
+                        f"lỗi có thể ảnh hưởng tới node này."
+                    )
+
+        prereq_ids = [
+            prereq for prereq in prerequisites.get(concept_id, [])
+            if prereq in concept_map
+        ]
+        weak_prereqs = [
+            prereq for prereq in prereq_ids
+            if float((mastery_scores or {}).get(prereq, 0.5)) < 0.75
+        ]
+        if weak_prereqs:
+            prereq_names = [
+                    f"{item} ({_concept_name(concept_map[item])})"
+                    for item in weak_prereqs
+            ]
+            study_steps.append(
+                    "1. Ôn lại node tiên quyết: " + ", ".join(prereq_names) + "."
+            )
+
+        if direct_wrong:
+            study_steps.append(
+                    f"2. Nắm lại phần sai của {concept_id} "
+                    f"({_concept_name(concept)}), bắt đầu bằng các câu sai đã nêu."
+            )
+        elif concept_id in review_ids:
+            study_steps.append(
+                    f"2. Củng cố node {concept_id} "
+                    f"({_concept_name(concept)}) trước khi chuyển sang node kế tiếp."
+            )
+        else:
+            study_steps.append(
+                    f"2. Làm thêm câu kiểm tra trực tiếp cho {concept_id} "
+                    f"({_concept_name(concept)}) để xác nhận kiến thức."
+            )
+
+        descendant_ids: list[str] = []
+        pending = list(next_concepts.get(concept_id, []))
+        visited: set[str] = set()
+        while pending:
+            descendant = pending.pop(0)
+            if descendant in visited or descendant == concept_id:
+                    continue
+            visited.add(descendant)
+            descendant_ids.append(descendant)
+            pending.extend(next_concepts.get(descendant, []))
+        descendant_names = [
+            f"{item} ({_concept_name(concept_map[item])})"
+            for item in descendant_ids if item in concept_map
+        ]
+        if descendant_names:
+            study_steps.append(
+                    "3. Sau đó ôn các node bị ảnh hưởng: "
+                    + ", ".join(descendant_names)
+                    + "."
+            )
+
+        explanations[concept_id] = {
+            "reasons": reasons,
+            "study_steps": study_steps,
+        }
+
+    return explanations
+
+
 def generate_concept_explanations(
     mastery_scores: dict[str, float],
     grade_details: list[dict[str, Any]] | None = None,
@@ -81,7 +285,13 @@ def generate_concept_explanations(
     concept_map = {concept["concept_id"]: concept for concept in concepts}
     question_map = {question["question_id"]: question for question in questions}
     if quiz_questions:
-        question_map.update({question["question_id"]: question for question in quiz_questions})
+        for question in quiz_questions:
+            question_id = str(question.get("question_id", ""))
+            if not question_id:
+                continue
+            merged = dict(question_map.get(question_id, {}))
+            merged.update(question)
+            question_map[question_id] = merged
     order_map = {
         question["question_id"]: index
         for index, question in enumerate(quiz_questions or [], start=1)
@@ -102,7 +312,76 @@ def generate_concept_explanations(
             prerequisites.setdefault(target, []).append(source)
             next_concepts.setdefault(source, []).append(target)
 
+    wrong_question_impacts: dict[str, list[str]] = {}
+    wrong_questions_by_source: dict[str, list[str]] = {}
+    skipped_question_impacts: dict[str, list[str]] = {}
+    skipped_questions_by_source: dict[str, list[str]] = {}
+    for qid, is_correct in status_map.items():
+        if is_correct:
+            continue
+        source_concepts = [
+            concept_id
+            for concept_id, linked_qids in questions_by_concept.items()
+            if qid in linked_qids
+        ]
+        for source_concept in source_concepts:
+            visited: set[str] = set()
+            pending = list(next_concepts.get(source_concept, []))
+            descendants: list[str] = []
+            while pending:
+                descendant = pending.pop(0)
+                if descendant in visited or descendant == source_concept:
+                    continue
+                visited.add(descendant)
+                descendants.append(descendant)
+                pending.extend(next_concepts.get(descendant, []))
+
+            affected = [
+                item
+                for item in concept_map
+                if item == source_concept or item in descendants
+            ]
+            for concept_id in affected:
+                wrong_question_impacts.setdefault(concept_id, []).append(qid)
+                if concept_id != source_concept:
+                    wrong_questions_by_source.setdefault(concept_id, []).append(source_concept)
+
+    for qid in order_map:
+        if qid in status_map:
+            continue
+        source_concepts = [
+            concept_id
+            for concept_id, linked_qids in questions_by_concept.items()
+            if qid in linked_qids
+        ]
+        for source_concept in source_concepts:
+            visited: set[str] = set()
+            pending = list(next_concepts.get(source_concept, []))
+            descendants: list[str] = []
+            while pending:
+                descendant = pending.pop(0)
+                if descendant in visited or descendant == source_concept:
+                    continue
+                visited.add(descendant)
+                descendants.append(descendant)
+                pending.extend(next_concepts.get(descendant, []))
+
+            affected = [
+                item
+                for item in concept_map
+                if item == source_concept or item in descendants
+            ]
+            for concept_id in affected:
+                skipped_question_impacts.setdefault(concept_id, []).append(qid)
+                if concept_id != source_concept:
+                    skipped_questions_by_source.setdefault(concept_id, []).append(source_concept)
+
     explanations = {}
+    grade_map = {
+        str(item["question_id"]): item
+        for item in (grade_details or [])
+        if item.get("question_id") is not None
+    }
     for concept_id, concept in concept_map.items():
         score = float(mastery_scores.get(concept_id, 0.5))
         linked_qids = questions_by_concept.get(concept_id, [])
@@ -119,12 +398,276 @@ def generate_concept_explanations(
         bloom = int(concept.get("bloom_required", 2))
         citations = _sources(concept, questions, concept_id, edges)
         reasons = []
+        if score < 0.5:
+            direct_wrong = list(dict.fromkeys(wrong))
+            for qid in direct_wrong:
+                question_label = (
+                    f"Câu {order_map[qid]} ({qid})"
+                    if qid in order_map else qid
+                )
+                question = question_map.get(qid, {})
+                grade_detail = grade_map.get(qid, {})
+                chosen = str(grade_detail.get("chosen", "")).strip()
+                correct = str(question.get("correct_answer", "")).strip()
+
+                direct_name = f"{concept_id} ({_concept_name(concept)})"
+                visited: set[str] = set()
+                pending = list(next_concepts.get(concept_id, []))
+                descendants: list[str] = []
+                while pending:
+                    descendant = pending.pop(0)
+                    if descendant in visited or descendant == concept_id:
+                        continue
+                    visited.add(descendant)
+                    descendants.append(descendant)
+                    pending.extend(next_concepts.get(descendant, []))
+                descendants = [item for item in descendants if item in concept_map]
+
+                answer_detail = []
+                if chosen:
+                    answer_detail.append(f"đã chọn {chosen}")
+                if correct:
+                    answer_detail.append(f"đáp án đúng {correct}")
+                answer_text = "; ".join(answer_detail)
+                if answer_text:
+                    answer_text = f" — {answer_text}"
+
+                reasons.append(
+                    f"{question_label} sai{answer_text}, gắn trực tiếp với "
+                    f"{direct_name}."
+                )
+                if descendants:
+                    descendant_names = [
+                        f"{item} ({_concept_name(concept_map[item])})"
+                        for item in descendants
+                    ]
+                    reasons.append(
+                        "Lỗi có thể lan truyền tới: "
+                        + ", ".join(descendant_names)
+                        + "."
+                    )
+
+                question_explanation = str(question.get("explanation", "")).strip()
+                if question_explanation:
+                    reasons.append(f"Lý do/dự kiến giải thích: {question_explanation}")
+
+            if not wrong:
+                incoming_sources = list(dict.fromkeys(
+                    source_id
+                    for source_id in wrong_questions_by_source.get(concept_id, [])
+                    if source_id in concept_map
+                ))
+                inherited_qids = list(dict.fromkeys(
+                    wrong_question_impacts.get(concept_id, [])
+                ))
+                for source_id in incoming_sources:
+                    source_name = (
+                        f"{source_id} ({_concept_name(concept_map[source_id])})"
+                    )
+                    source_qids = [
+                        qid
+                        for qid in inherited_qids
+                        if qid in questions_by_concept.get(source_id, [])
+                    ]
+                    q_labels = [
+                        f"Câu {order_map[qid]} ({qid})"
+                        if qid in order_map else qid
+                        for qid in source_qids
+                    ]
+                    if q_labels:
+                        reasons.append(
+                            f"{', '.join(q_labels)} sai ở node tiền quyết "
+                            f"{source_name}, nên có thể lan truyền tới "
+                            f"{concept_id} ({_concept_name(concept)})."
+                        )
+
+            direct_skipped = list(dict.fromkeys(skipped))
+            for qid in direct_skipped:
+                question_label = (
+                    f"Câu {order_map[qid]} ({qid})"
+                    if qid in order_map else qid
+                )
+                direct_name = f"{concept_id} ({_concept_name(concept)})"
+                reasons.append(
+                    f"{question_label} bị bỏ trống, gắn trực tiếp với "
+                    f"{direct_name}. Việc không trả lời khiến không thể "
+                    "xác nhận node này đã được nắm vững."
+                )
+
+                visited: set[str] = set()
+                pending = list(next_concepts.get(concept_id, []))
+                descendants: list[str] = []
+                while pending:
+                    descendant = pending.pop(0)
+                    if descendant in visited or descendant == concept_id:
+                        continue
+                    visited.add(descendant)
+                    descendants.append(descendant)
+                    pending.extend(next_concepts.get(descendant, []))
+                descendants = [item for item in descendants if item in concept_map]
+                if descendants:
+                    descendant_names = [
+                        f"{item} ({_concept_name(concept_map[item])})"
+                        for item in descendants
+                    ]
+                    reasons.append(
+                        "Việc bỏ trống câu này có thể lan truyền tới "
+                        + ", ".join(descendant_names)
+                        + "."
+                    )
+
+            if not direct_skipped:
+                incoming_skipped_sources = list(dict.fromkeys(
+                    source_id
+                    for source_id in skipped_questions_by_source.get(concept_id, [])
+                    if source_id in concept_map
+                ))
+                inherited_skipped = list(dict.fromkeys(
+                    skipped_question_impacts.get(concept_id, [])
+                ))
+                for source_id in incoming_skipped_sources:
+                    source_name = (
+                        f"{source_id} ({_concept_name(concept_map[source_id])})"
+                    )
+                    source_qids = [
+                        qid
+                        for qid in inherited_skipped
+                        if qid in questions_by_concept.get(source_id, [])
+                    ]
+                    q_labels = [
+                        f"Câu {order_map[qid]} ({qid})"
+                        if qid in order_map else qid
+                        for qid in source_qids
+                    ]
+                    if q_labels:
+                        reasons.append(
+                            f"{', '.join(q_labels)} bị bỏ trống ở node tiền quyết "
+                            f"{source_name}, nên có thể lan truyền tới "
+                            f"{concept_id} ({_concept_name(concept)})."
+                        )
+
+            if not reasons:
+                weak_names = [
+                    f"{item} ({_concept_name(concept_map[item])}: "
+                    f"{mastery_scores.get(item, 0.5):.0%})"
+                    for item in weak_prereqs if item in concept_map
+                ]
+                if weak_names:
+                    reasons.append(
+                        "Không phát hiện câu sai hoặc câu bỏ trống trực tiếp; "
+                        "Dự đoán lỗ hổng dựa trên điểm thấp của các node tiền quyết: "
+                        + ", ".join(weak_names)
+                        + "."
+                    )
+                elif linked_qids:
+                    related_ids = list(dict.fromkeys(
+                        weak_prereqs
+                        + [
+                            item
+                            for item in next_concepts.get(concept_id, [])
+                            if mastery_scores.get(item, 0.5) < 0.5
+                        ]
+                    ))
+                    related_names = [
+                        f"{item} ({_concept_name(concept_map[item])}: "
+                        f"{mastery_scores.get(item, 0.5):.0%})"
+                        for item in related_ids if item in concept_map
+                    ]
+                    basis = []
+                    if related_names:
+                        basis.append("điểm thấp của node liên quan: " + ", ".join(related_names))
+                    if basis:
+                        reasons.append(
+                            "Không phát hiện câu sai hoặc câu bỏ trống trực tiếp "
+                            "liên kết với node này. Dự đoán điểm thấp dựa trên "
+                            + "; ".join(basis)
+                            + "."
+                        )
+                    else:
+                        reasons.append(
+                            "Node này có câu hỏi liên kết nhưng không phát hiện "
+                            "câu sai, câu bỏ trống hoặc node tiền quyết yếu. "
+                            "Đây là lỗ hổng dự đoán của GNN, cần xác nhận thêm "
+                            "bằng câu hỏi trực tiếp với node này."
+                        )
+                else:
+                    related_ids = list(dict.fromkeys(
+                        weak_prereqs
+                        + [
+                            item
+                            for item in next_concepts.get(concept_id, [])
+                            if mastery_scores.get(item, 0.5) < 0.5
+                        ]
+                    ))
+                    related_names = [
+                        f"{item} ({_concept_name(concept_map[item])}: "
+                        f"{mastery_scores.get(item, 0.5):.0%})"
+                        for item in related_ids if item in concept_map
+                    ]
+                    reasons.append(
+                        "Node này chưa có câu hỏi hoặc cạnh kiểm tra trực tiếp "
+                        "trong dữ liệu. GNN dự đoán điểm thấp dựa trên quan hệ "
+                        "tiên quyết và điểm thành thạo của "
+                        + (
+                            ", ".join(related_names)
+                            if related_names
+                            else "các node liên quan trong đồ thị"
+                        )
+                        + "."
+                    )
+            explanations[concept_id] = {
+                "concept_id": concept_id,
+                "concept_name": _concept_name(concept),
+                "chapter": concept.get("chapter", ""),
+                "score": score,
+                "bloom_required": bloom,
+                "category": "RED",
+                "source_references": citations,
+                "reasons": reasons,
+            }
+            continue
+
         if wrong:
             labels = [
                 f"Câu {order_map[qid]} ({qid})" if qid in order_map else qid
                 for qid in wrong
             ]
             reasons.append("Trả lời sai: " + ", ".join(labels) + ".")
+            for qid in wrong:
+                question_label = (
+                    f"Câu {order_map[qid]} ({qid})"
+                    if qid in order_map else qid
+                )
+                visited: set[str] = set()
+                pending = list(next_concepts.get(concept_id, []))
+                descendants: list[str] = []
+                while pending:
+                    descendant = pending.pop(0)
+                    if descendant in visited or descendant == concept_id:
+                        continue
+                    visited.add(descendant)
+                    descendants.append(descendant)
+                    pending.extend(next_concepts.get(descendant, []))
+                descendants = [
+                    item for item in descendants
+                    if item in concept_map
+                ]
+                direct_name = f"{concept_id} ({_concept_name(concept)})"
+                if descendants:
+                    descendant_names = [
+                        f"{item} ({_concept_name(concept_map[item])})"
+                        for item in descendants
+                    ]
+                    reasons.append(
+                        f"{question_label} sai ảnh hưởng trực tiếp tới "
+                        f"{direct_name}; lỗi này có thể lan truyền tới "
+                        f"{', '.join(descendant_names)}."
+                    )
+                else:
+                    reasons.append(
+                        f"{question_label} sai ảnh hưởng trực tiếp tới "
+                        f"{direct_name}; không tìm thấy node kế tiếp bị lan truyền."
+                    )
         elif skipped:
             labels = [
                 f"Câu {order_map[qid]} ({qid})" for qid in skipped
@@ -132,6 +675,24 @@ def generate_concept_explanations(
             reasons.append("Chưa trả lời: " + ", ".join(labels) + ".")
         elif right:
             reasons.append(f"Đã trả lời đúng {len(right)} câu hỏi liên kết.")
+        if concept_id not in wrong and concept_id in wrong_question_impacts:
+            source_ids = wrong_questions_by_source.get(concept_id, [])
+            linked_wrong_qids = wrong_question_impacts[concept_id]
+            question_labels = [
+                f"Câu {order_map[qid]} ({qid})"
+                if qid in order_map else qid
+                for qid in linked_wrong_qids
+            ]
+            source_names = [
+                f"{item} ({_concept_name(concept_map[item])})"
+                for item in source_ids if item in concept_map
+            ]
+            if source_names:
+                reasons.append(
+                    f"Node này có thể bị ảnh hưởng lan truyền do sai ở "
+                    f"{', '.join(question_labels)}; lỗi ban đầu từ "
+                    f"{', '.join(source_names)}."
+                )
         if weak_prereqs:
             names = [
                 f"{item} ({_concept_name(concept_map[item])})"
@@ -203,7 +764,7 @@ def build_knowledge_graph_html(
         net.add_node(
             concept_id,
             label=f"{concept_id}: {shorten_name(name)}\n({score:.0%})",
-            title=escape(name),
+            title=_tooltip_text(name),
             color={
                 "background": background,
                 "border": border,
@@ -273,7 +834,7 @@ def build_draft_concept_graph_html(
         net.add_node(
             concept_id,
             label=f"{concept_id}: {shorten_name(name)}",
-            title=escape(name + ("\n" + description if description else "")),
+            title=_tooltip_text(name + ("\n" + description if description else "")),
             color={"background": "#DCEBFA", "border": "#3478B8"},
             shape="dot",
             size=25,
@@ -286,7 +847,7 @@ def build_draft_concept_graph_html(
         net.add_node(
             question_id,
             label=f"{question_id}: {shorten_name(label, 32)}",
-            title=escape(label),
+            title=_tooltip_text(label),
             color={"background": "#FCE8D5", "border": "#D9822B"},
             shape="box",
             size=18,

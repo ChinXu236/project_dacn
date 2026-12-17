@@ -2,6 +2,7 @@ import os
 import random
 import sqlite3
 import sys
+import tempfile
 from typing import Any, cast
 
 import pandas as pd
@@ -14,17 +15,20 @@ if ROOT_DIR not in sys.path:
 
 import data_pipeline.database as db
 from web_app.graph_viz import (
-    build_draft_concept_graph_html,
     build_knowledge_graph_html,
     generate_concept_explanations,
+    generate_reinforcement_explanations,
 )
 from web_app.mock_ai import (
     build_demo_user_answers,
-    generate_and_evaluate_subject,
     run_gnn_diagnosis,
 )
+from web_app.subject_management import (
+    option_map as _option_map,
+    render_subject_management_tab,
+)
 
-st.set_page_config(page_title="Nền tảng Chẩn đoán Học tập", layout="wide")
+st.set_page_config(page_title="Nền Tảng Hỗ Trợ Học Tập", layout="wide")
 
 Question = dict[str, Any]
 Concept = dict[str, Any]
@@ -48,6 +52,7 @@ def _init_state() -> None:
         "user": None,
         "local_history": [],
         "guest_subjects": {},
+        "subject_overrides": {},
         "quiz_questions": [],
         "quiz_option_orders": {},
         "session_id": None,
@@ -60,6 +65,8 @@ def _init_state() -> None:
         "training_data_saved": False,
         "training_save_error": None,
         "preview_pdf_path": None,
+        "document_view_open": False,
+        "document_view_selection": None,
         "quality_subject_id": None,
         "scroll_to_top_after_grade": False,
     }
@@ -75,6 +82,11 @@ def _init_state() -> None:
         for item in db.get_subjects(user_id=user_id)
     }
     subjects.update(cast(dict[int, Subject], st.session_state.guest_subjects))
+    user_scope = str(user_id) if user_id is not None else "guest"
+    overrides = cast(
+        dict[str, dict[int, Subject]], st.session_state.subject_overrides
+    )
+    subjects.update(overrides.get(user_scope, {}))
     st.session_state.subjects = subjects
     if not subjects:
         raise RuntimeError("Không có môn học khả dụng trong cơ sở dữ liệu.")
@@ -109,17 +121,6 @@ def _reset_quiz() -> None:
     st.session_state.scroll_to_top_after_grade = False
 
 
-def _option_map(question: Question) -> dict[str, str]:
-    options: Any = question.get("options")
-    if isinstance(options, dict):
-        option_values = cast(dict[str, Any], options)
-        return {key.upper(): str(value) for key, value in option_values.items()}
-    return {
-        key: str(question.get(f"option_{key.lower()}", ""))
-        for key in ("A", "B", "C", "D")
-    }
-
-
 def _question_edges(subject: Subject) -> list[Edge]:
     edges = cast(list[Edge], subject["edges"])
     return [
@@ -151,6 +152,130 @@ def _select_questions(subject: Subject, per_concept: int) -> list[Question]:
     selected = [dict(by_id[question_id]) for question_id in selected_ids]
     random.shuffle(selected)
     return selected
+
+
+def _select_route_questions(
+    subject: Subject,
+    weak_concepts: list[Concept],
+    mastery_scores: dict[str, float],
+    details: list[GradeDetail],
+) -> list[Question]:
+    questions = cast(list[Question], subject["questions"])
+    edges = cast(list[Edge], subject["edges"])
+    by_id = {str(question["question_id"]): question for question in questions}
+    questions_by_concept: dict[str, list[str]] = {}
+    prerequisites: dict[str, list[str]] = {}
+    descendants: dict[str, list[str]] = {}
+    prerequisite_weights: dict[tuple[str, str], float] = {}
+    question_weights: dict[tuple[str, str], float] = {}
+
+    for edge in edges:
+        edge_type = str(edge.get("relation", edge.get("edge_type", "")))
+        source = str(edge.get("source_id", ""))
+        target = str(edge.get("target_id", ""))
+        weight = max(0.0, float(edge.get("weight", 1.0)))
+        if edge_type in {"tests", "question_concept"}:
+            questions_by_concept.setdefault(target, []).append(source)
+            question_weights[(source, target)] = weight
+        elif edge_type == "prerequisite":
+            prerequisites.setdefault(target, []).append(source)
+            descendants.setdefault(source, []).append(target)
+            prerequisite_weights[(source, target)] = weight
+
+    weak_ids = [
+        str(concept["concept_id"])
+        for concept in weak_concepts
+        if float(mastery_scores.get(str(concept["concept_id"]), 0.5)) < 0.75
+    ]
+    priority_coefficients: dict[str, float] = {}
+    for concept_id in weak_ids:
+        base_coefficient = 1.0 + (0.75 - float(mastery_scores.get(concept_id, 0.5)))
+        priority_coefficients[concept_id] = max(
+            priority_coefficients.get(concept_id, 0.0),
+            base_coefficient,
+        )
+
+        pending = [
+            (prereq, base_coefficient * 0.8 * prerequisite_weights.get((prereq, concept_id), 1.0))
+            for prereq in prerequisites.get(concept_id, [])
+        ]
+        visited: dict[str, float] = {}
+        while pending:
+            related_id, coefficient = pending.pop(0)
+            if coefficient <= visited.get(related_id, 0.0):
+                continue
+            visited[related_id] = coefficient
+            priority_coefficients[related_id] = max(
+                priority_coefficients.get(related_id, 0.0),
+                coefficient,
+            )
+            pending.extend(
+                (
+                    prereq,
+                    coefficient * 0.8 * prerequisite_weights.get((prereq, related_id), 1.0),
+                )
+                for prereq in prerequisites.get(related_id, [])
+            )
+
+        pending = [
+            (
+                descendant,
+                base_coefficient
+                * 0.5
+                * prerequisite_weights.get((concept_id, descendant), 1.0),
+            )
+            for descendant in descendants.get(concept_id, [])
+        ]
+        visited: dict[str, float] = {}
+        while pending:
+            descendant, coefficient = pending.pop(0)
+            if coefficient <= visited.get(descendant, 0.0) or descendant == concept_id:
+                continue
+            visited[descendant] = coefficient
+            priority_coefficients[descendant] = max(
+                priority_coefficients.get(descendant, 0.0),
+                coefficient,
+            )
+            pending.extend(
+                (
+                    next_id,
+                    coefficient
+                    * 0.5
+                    * prerequisite_weights.get((descendant, next_id), 1.0),
+                )
+                for next_id in descendants.get(descendant, [])
+            )
+
+    wrong_ids = [
+        str(detail["question_id"])
+        for detail in details
+        if detail.get("is_correct") is False
+    ]
+    wrong_set = set(wrong_ids)
+    question_coefficients = {
+        question_id: max(
+            (
+                priority_coefficients.get(concept_id, 0.0)
+                * question_weights.get((question_id, concept_id), 1.0)
+                for concept_id, linked_ids in questions_by_concept.items()
+                if question_id in linked_ids
+            ),
+            default=0.0,
+        )
+        for question_id in by_id
+    }
+    ranked_ids = sorted(
+        by_id,
+        key=lambda question_id: (
+            question_id not in wrong_set,
+            -question_coefficients[question_id],
+            random.random(),
+        ),
+    )
+    target_count = min(30, len(ranked_ids), max(10, len(priority_coefficients)))
+    selected_ids = ranked_ids[:target_count]
+
+    return [dict(by_id[question_id]) for question_id in selected_ids]
 
 
 def _load_new_quiz(per_concept: int) -> None:
@@ -207,6 +332,17 @@ def _history_for_user_and_subject() -> list[HistoryRecord]:
     ]))
 
 
+def _cumulative_grade_details(
+    current_details: list[GradeDetail],
+) -> list[GradeDetail]:
+    previous_details = [
+        detail
+        for record in _history_for_user_and_subject()
+        for detail in cast(list[GradeDetail], record.get("details", []))
+    ]
+    return previous_details + current_details
+
+
 def _record_result(
     subject: Subject,
     details: list[GradeDetail],
@@ -255,60 +391,61 @@ def _record_result(
     return record
 
 
-def _render_auth_sidebar() -> None:
-    st.markdown("### Tài khoản")
+def _render_account_dropdown() -> None:
     user = cast(User | None, st.session_state.user)
     if user:
-        st.success(f"Đang đăng nhập: **{user['username']}**")
-        if st.button("Đăng xuất", use_container_width=True):
-            st.session_state.user = None
-            _reset_quiz()
-            st.rerun()
-        return
-
-    mode = st.radio(
-        "Chế độ",
-        ["Dùng thử (Guest)", "Đăng nhập", "Đăng ký"],
-        horizontal=False,
-        key="auth_mode",
-    )
-    if mode == "Dùng thử (Guest)":
-        st.caption("Lịch sử Guest chỉ tồn tại trong phiên trình duyệt hiện tại.")
-        return
-    with st.form("account_form"):
-        username = st.text_input("Tên đăng nhập")
-        password = st.text_input("Mật khẩu", type="password")
-        submitted = st.form_submit_button(mode)
-    if not submitted:
-        return
-    if not username.strip() or not password:
-        st.error("Vui lòng nhập tên đăng nhập và mật khẩu.")
-        return
-
-    if mode == "Đăng ký":
-        user_id = db.register_user(username.strip(), password)
-        if user_id is None:
-            st.error("Tên đăng nhập đã tồn tại.")
-            return
-        st.session_state.user = {
-            "user_id": user_id,
-            "username": username.strip(),
-            "role": "student",
-        }
-        _reset_quiz()
-        st.success("Tạo tài khoản thành công.")
-        st.rerun()
+        with st.popover(f"{user['username']}"):
+            st.caption("Tài khoản đã đăng nhập")
+            if st.button("Đăng xuất", use_container_width=True, key="account_logout"):
+                st.session_state.user = None
+                _reset_quiz()
+                st.rerun()
     else:
-        account = db.authenticate_user(username.strip(), password)
-        if account:
-            st.session_state.user = {
-                "user_id": account["user_id"],
-                "username": username.strip(),
-                "role": account["role"],
-            }
-            _reset_quiz()
-            st.rerun()
-        st.error("Tên đăng nhập hoặc mật khẩu không đúng.")
+        with st.popover("Guest"):
+            mode = st.radio(
+                "Chế độ",
+                ["Dùng thử (Guest)", "Đăng nhập", "Đăng ký"],
+                horizontal=False,
+                key="account_dropdown_mode",
+            )
+            if mode == "Dùng thử (Guest)":
+                st.caption("Lịch sử Guest chỉ tồn tại trong phiên trình duyệt hiện tại.")
+                return
+
+            with st.form("account_dropdown_form"):
+                username = st.text_input("Tên đăng nhập")
+                password = st.text_input("Mật khẩu", type="password")
+                submitted = st.form_submit_button(mode)
+            if not submitted:
+                return
+            if not username.strip() or not password:
+                st.error("Vui lòng nhập tên đăng nhập và mật khẩu.")
+                return
+
+            if mode == "Đăng ký":
+                user_id = db.register_user(username.strip(), password)
+                if user_id is None:
+                    st.error("Tên đăng nhập đã tồn tại.")
+                    return
+                st.session_state.user = {
+                    "user_id": user_id,
+                    "username": username.strip(),
+                    "role": "student",
+                }
+                _reset_quiz()
+                st.success("Tạo tài khoản thành công.")
+                st.rerun()
+
+            account = db.authenticate_user(username.strip(), password)
+            if account:
+                st.session_state.user = {
+                    "user_id": account["user_id"],
+                    "username": username.strip(),
+                    "role": account["role"],
+                }
+                _reset_quiz()
+                st.rerun()
+            st.error("Tên đăng nhập hoặc mật khẩu không đúng.")
 
 
 def _render_pdf_preview(path: str, height: int = 560) -> None:
@@ -336,116 +473,13 @@ def _render_pdf_preview(path: str, height: int = 560) -> None:
         st.warning(f"Không thể xem trước PDF: {error}")
 
 
-def _render_quality_report(subject: Subject) -> None:
-    report = cast(dict[str, Any] | None, subject.get("quality_report"))
-    if not report:
-        st.info("Môn học chưa có báo cáo kiểm định.")
-        return
-    metrics = cast(dict[str, float], report.get("metrics", {}))
-    st.subheader("Bảng Kết quả Kiểm định Chất lượng Bộ đề")
-    score_col, status_col = st.columns(2)
-    score_col.metric("Điểm tổng", f"{report.get('overall_score', 0):.2f}/100")
-    if report.get("passed"):
-        status_col.success("ĐẠT")
-    else:
-        status_col.error("CHƯA ĐẠT")
-    labels = [
-        ("concept_coverage", "Độ phủ khái niệm"),
-        ("bloom_alignment", "Độ khớp thang Bloom"),
-        ("grounding_faithfulness", "Độ bám sát học liệu"),
-        ("distractor_validity", "Chất lượng đáp án nhiễu"),
-    ]
-    columns = st.columns(4)
-    for column, (key, label) in zip(columns, labels):
-        value = float(metrics.get(key, 0))
-        column.metric(label, f"{value:.1f}%")
-        column.progress(max(0.0, min(1.0, value / 100)))
-    warnings = report.get("warnings", [])
-    if warnings:
-        with st.expander("Cảnh báo kiểm định", expanded=True):
-            for warning in warnings:
-                st.warning(warning)
-
-    graph_tab = st.tabs(["Đồ thị concepts & edges"])[0]
-    with graph_tab:
-        concepts = cast(list[Concept], subject.get("concepts", []))
-        edges = cast(list[Edge], subject.get("edges", []))
-        if not concepts:
-            st.info("Môn học này chưa có concepts để vẽ đồ thị.")
-        else:
-            prerequisite_count = sum(edge.get("edge_type", edge.get("relation")) == "prerequisite" for edge in edges)
-            question_edge_count = sum(edge.get("edge_type", edge.get("relation")) in {"question_concept", "tests"} for edge in edges)
-            metric_cols = st.columns(3)
-            metric_cols[0].metric("Concepts", len(concepts))
-            metric_cols[1].metric("Liên kết tiên quyết", prerequisite_count)
-            metric_cols[2].metric("Liên kết câu hỏi", question_edge_count)
-            st.caption("Concept màu xanh; câu hỏi màu cam. Mũi tên xám là quan hệ tiên quyết, mũi tên nét đứt cam nối câu hỏi với concept được kiểm tra. Rê chuột lên nút để xem chi tiết.")
-            graph_html = build_draft_concept_graph_html(concepts, edges, cast(list[Question], subject.get("questions", [])))
-            components.html(graph_html, height=640, scrolling=True)
-    edited = cast(pd.DataFrame | None, st.session_state.get("quality_edited_questions"))
-    if edited is None or st.session_state.get("quality_subject_id") != subject["subject_id"]:
-        edited = pd.DataFrame([
-            {
-                "question_id": question["question_id"],
-                "question": question.get("content", question.get("question_text", "")),
-                "bloom_level": int(question.get("bloom_level", 2)),
-                "correct_answer": question.get("correct_answer", "A"),
-                **{f"option_{key}": value for key, value in _option_map(question).items()},
-                "source_snippet": question.get("source_snippet", ""),
-                "source_page": question.get("source_page", ""),
-            }
-            for question in cast(list[Question], subject["questions"])
-        ])
-    with st.form(f"edit_questions_{subject['subject_id']}"):
-        edited = st.data_editor(
-            edited,
-            use_container_width=True,
-            hide_index=True,
-            disabled=["question_id", "source_snippet", "source_page"],
-            column_config={
-                "bloom_level": st.column_config.SelectboxColumn(
-                    "Bloom", options=[1, 2, 3], required=True
-                ),
-                "correct_answer": st.column_config.SelectboxColumn(
-                    "Đáp án đúng", options=["A", "B", "C", "D"], required=True
-                ),
-                "source_snippet": st.column_config.TextColumn("Trích dẫn nguồn"),
-                "source_page": st.column_config.TextColumn("Trang/slide"),
-            },
-            key=f"question_editor_{subject['subject_id']}",
-        )
-        save_edited = st.form_submit_button("Lưu chỉnh sửa câu hỏi")
-    if save_edited:
-        changed: list[Question] = []
-        for row in edited.to_dict("records"):
-            changed.append({
-                "question_id": row["question_id"],
-                "content": row["question"],
-                "question_text": row["question"],
-                "bloom_level": int(row["bloom_level"]),
-                "correct_answer": row["correct_answer"],
-                "options": {
-                    key: row.get(f"option_{key}", "")
-                    for key in ("A", "B", "C", "D")
-                },
-                "source_snippet": row["source_snippet"],
-                "source_page": row["source_page"],
-            })
-        if int(subject["subject_id"]) > 0:
-            user = cast(User | None, st.session_state.user)
-            db.update_subject_questions(
-                int(subject["subject_id"]),
-                changed,
-                user_id=int(user["user_id"]) if user else None,
-            )
-        subject["questions"] = changed
-        st.session_state.quality_edited_questions = edited
-        st.success("Đã lưu chỉnh sửa câu hỏi.")
+_account_spacer, account_column = st.columns([9, 3], vertical_alignment="center")
+with account_column:
+    _render_account_dropdown()
 
 
 with st.sidebar:
-    st.title("Nền tảng học tập GNN")
-    _render_auth_sidebar()
+    st.title("Nền Tảng Hỗ Trợ Học Tập")
     st.divider()
     st.markdown("### Môn học")
     subjects = cast(dict[int, Subject], st.session_state.subjects)
@@ -467,12 +501,36 @@ with st.sidebar:
     if active_id != st.session_state.active_subject_id:
         st.session_state.active_subject_id = active_id
         st.session_state.preview_pdf_path = None
+        st.session_state.document_view_open = False
+        st.session_state.document_view_selection = None
         _reset_quiz()
         st.rerun()
 
+    subject = _active_subject()
+    subject_docs = cast(list[dict[str, Any]], subject.get("documents", []))
+    default_pdf_paths: list[str] = []
+    if not subject_docs and subject["subject_id"] == 1:
+        doc_dir = os.path.join(ROOT_DIR, "docs")
+        default_pdf_paths = [
+            os.path.join(doc_dir, filename)
+            for filename in sorted(os.listdir(doc_dir))
+            if filename.lower().endswith(".pdf")
+        ] if os.path.isdir(doc_dir) else []
+    has_documents = bool(subject_docs or default_pdf_paths)
+    if st.button(
+        "Xem tài liệu",
+        use_container_width=True,
+        disabled=not has_documents,
+        key="open_document_view",
+    ):
+        st.session_state.document_view_open = True
+        st.session_state.document_view_selection = 0
+        st.rerun()
+    if not has_documents:
+        st.caption("Môn học này chưa có tài liệu.")
+
     st.divider()
     st.markdown("### Cấu hình bài kiểm tra")
-    subject = _active_subject()
     available_questions = len(cast(list[Question], subject["questions"]))
     available_concepts = len(cast(list[Concept], subject["concepts"]))
     quiz_mode = int(st.radio(
@@ -487,9 +545,11 @@ with st.sidebar:
     ))
     st.caption(f"{len(subject['concepts'])} khái niệm · {len(subject['questions'])} câu có sẵn")
     if st.button("Tạo đề mới", type="primary", use_container_width=True):
+        st.session_state["main_tabs"] = "1. Kiểm tra Chẩn đoán"
         _load_new_quiz(quiz_mode)
         st.rerun()
     if st.button("Chạy Demo nhanh (Điền sẵn bài mẫu)", use_container_width=True):
+        st.session_state["main_tabs"] = "1. Kiểm tra Chẩn đoán"
         _load_new_quiz(quiz_mode)
         quiz_questions = cast(list[Question], st.session_state.quiz_questions)
         answers = build_demo_user_answers(
@@ -498,7 +558,9 @@ with st.sidebar:
         details = _make_grade_details(quiz_questions, answers)
         try:
             scores = run_gnn_diagnosis(
-                details, subject["concepts"], subject["edges"]
+                _cumulative_grade_details(details),
+                subject["concepts"],
+                subject["edges"],
             )
         except (ImportError, KeyError, OSError, RuntimeError, TypeError, ValueError) as error:
             st.error(f"Không thể chạy chẩn đoán GNN: {error}")
@@ -511,70 +573,9 @@ with st.sidebar:
             st.session_state.answered_count = len(answers)
             st.session_state.mastery_scores = scores
             st.session_state.loaded_history_details = None
+            st.session_state.scroll_to_top_after_grade = True
             st.rerun()
 
-    st.divider()
-    st.markdown("### Kho tài liệu")
-    subject_docs = cast(list[dict[str, Any]], subject.get("documents", []))
-    if subject_docs:
-        selected_doc = int(st.selectbox(
-            "Tài liệu môn học", range(len(subject_docs)),
-            format_func=lambda index: subject_docs[int(index)]["filename"],
-        ))
-        document = subject_docs[selected_doc]
-        user = cast(User | None, st.session_state.user)
-        if "content" in document:
-            st.download_button(
-                f"Tải {document['filename']}",
-                document["content"],
-                file_name=document["filename"],
-                use_container_width=True,
-            )
-        elif not user:
-            st.info("Đăng nhập bằng tài khoản sở hữu môn học để tải tài liệu đã lưu.")
-        else:
-            filename, content_type, content = db.read_subject_document(
-                int(document["document_id"]),
-                int(subject["subject_id"]),
-                int(user["user_id"]),
-            )
-            st.download_button(
-                f"Tải {filename}",
-                content,
-                file_name=filename,
-                mime=content_type,
-                use_container_width=True,
-            )
-        if document["filename"].lower().endswith(".pdf"):
-            st.caption("Tệp PDF đã tải lên có thể tải xuống để xem.")
-    elif subject["subject_id"] == 1:
-        doc_dir = os.path.join(ROOT_DIR, "docs")
-        pdf_paths = [
-            os.path.join(doc_dir, filename)
-            for filename in sorted(os.listdir(doc_dir))
-            if filename.lower().endswith(".pdf")
-        ] if os.path.isdir(doc_dir) else []
-        if pdf_paths:
-            selected_path = st.selectbox(
-                "Slide / giáo trình",
-                pdf_paths,
-                format_func=os.path.basename,
-            )
-            with open(selected_path, "rb") as source:
-                st.download_button(
-                    f"Tải {os.path.basename(selected_path)}",
-                    source.read(),
-                    file_name=os.path.basename(selected_path),
-                    use_container_width=True,
-                )
-            if st.toggle("Xem trực tiếp PDF"):
-                st.session_state.preview_pdf_path = selected_path
-            else:
-                st.session_state.preview_pdf_path = None
-        else:
-            st.caption("Chưa tìm thấy PDF trong thư mục docs/.")
-    else:
-        st.caption("Môn học này chưa có tài liệu.")
     st.divider()
     st.markdown("### Chú thích bản đồ")
     st.markdown("🔴 **Đỏ (< 50%):** Lỗ hổng kiến thức")
@@ -583,18 +584,144 @@ with st.sidebar:
 
 
 subject = _active_subject()
+if bool(st.session_state.document_view_open):
+    st.header(f"Tài liệu môn học — {subject['subject_name']}")
+
+    subject_docs = cast(list[dict[str, Any]], subject.get("documents", []))
+    default_pdf_paths: list[str] = []
+    if not subject_docs and subject["subject_id"] == 1:
+        doc_dir = os.path.join(ROOT_DIR, "docs")
+        default_pdf_paths = [
+            os.path.join(doc_dir, filename)
+            for filename in sorted(os.listdir(doc_dir))
+            if filename.lower().endswith(".pdf")
+        ] if os.path.isdir(doc_dir) else []
+
+    if subject_docs:
+        filenames = [str(document["filename"]) for document in subject_docs]
+        selected_index = int(st.session_state.document_view_selection or 0)
+        selected_index = min(selected_index, len(subject_docs) - 1)
+
+        selector_col, download_col, back_col = st.columns([6, 2, 1])
+        with selector_col:
+            selected_index = int(st.selectbox(
+                "Chọn tài liệu",
+                range(len(subject_docs)),
+                index=selected_index,
+                format_func=lambda index: filenames[int(index)],
+                key="document_view_subject_selector",
+            ))
+        st.session_state.document_view_selection = selected_index
+        document = subject_docs[selected_index]
+        filename = filenames[selected_index]
+
+        document_content: bytes | None = None
+        if "content" in document:
+            document_content = cast(bytes, document["content"])
+        else:
+            user = cast(User | None, st.session_state.user)
+            if user:
+                try:
+                    _, _, document_content = db.read_subject_document(
+                        int(document["document_id"]),
+                        int(subject["subject_id"]),
+                        int(user["user_id"]),
+                    )
+                except (OSError, RuntimeError, sqlite3.Error, KeyError, TypeError, ValueError):
+                    document_content = None
+
+        with download_col:
+            if document_content is not None:
+                st.download_button(
+                    "Tải tài liệu",
+                    document_content,
+                    file_name=filename,
+                    use_container_width=True,
+                    key="document_view_download",
+                )
+            else:
+                st.caption("Không thể tải tài liệu.")
+        with back_col:
+            if st.button("Quay lại", use_container_width=True, key="document_view_back"):
+                st.session_state.document_view_open = False
+                st.session_state.document_view_selection = None
+                st.rerun()
+
+        if filename.lower().endswith(".pdf") and document_content is not None:
+            preview_path = os.path.join(
+                tempfile.gettempdir(),
+                f"project_dacn_subject_{int(subject['subject_id'])}_{selected_index}.pdf",
+            )
+            with open(preview_path, "wb") as preview_file:
+                preview_file.write(document_content)
+            st.session_state.preview_pdf_path = preview_path
+            _render_pdf_preview(preview_path)
+        elif document_content is not None:
+            st.info("Tài liệu này không hỗ trợ xem trực tiếp. Hãy sử dụng nút Tải tài liệu.")
+        else:
+            st.info("Đăng nhập bằng tài khoản sở hữu môn học để xem tài liệu đã lưu.")
+    elif default_pdf_paths:
+        selected_index = int(st.session_state.document_view_selection or 0)
+        selected_index = min(selected_index, len(default_pdf_paths) - 1)
+
+        selector_col, download_col, back_col = st.columns([6, 2, 1])
+        with selector_col:
+            selected_index = int(st.selectbox(
+                "Chọn tài liệu",
+                range(len(default_pdf_paths)),
+                index=selected_index,
+                format_func=lambda index: os.path.basename(default_pdf_paths[int(index)]),
+                key="document_view_default_selector",
+            ))
+        st.session_state.document_view_selection = selected_index
+        selected_path = default_pdf_paths[selected_index]
+
+        with download_col:
+            with open(selected_path, "rb") as source:
+                st.download_button(
+                    "Tải tài liệu",
+                    source.read(),
+                    file_name=os.path.basename(selected_path),
+                    use_container_width=True,
+                    key="document_view_default_download",
+                )
+        with back_col:
+            if st.button("Quay lại", use_container_width=True, key="document_view_default_back"):
+                st.session_state.document_view_open = False
+                st.session_state.document_view_selection = None
+                st.rerun()
+
+        st.session_state.preview_pdf_path = selected_path
+        _render_pdf_preview(selected_path)
+    else:
+        if st.button("Quay lại", key="document_view_empty_back"):
+            st.session_state.document_view_open = False
+            st.rerun()
+        st.info("Môn học này chưa có tài liệu.")
+
+    st.stop()
+
 st.header(f"Chẩn đoán lỗ hổng kiến thức — {subject['subject_name']}")
-if st.session_state.preview_pdf_path and os.path.exists(st.session_state.preview_pdf_path):
-    with st.expander(f"Tài liệu: {os.path.basename(st.session_state.preview_pdf_path)}", expanded=True):
-        _render_pdf_preview(st.session_state.preview_pdf_path)
 
 tabs = st.tabs([
     "1. Kiểm tra Chẩn đoán",
     "2. Bản đồ Tri thức",
     "3. Lộ trình Ôn tập",
     "4. Lịch sử Học tập",
-    "5. Khởi tạo Môn học & Kiểm định Đề",
-])
+    "5. Khởi tạo Môn học và bổ sung tài liệu",
+], key="main_tabs", on_change="rerun")
+if st.session_state.scroll_to_top_after_grade:
+    components.html(
+        """
+        <script>
+        const main = window.parent.document.querySelector('[data-testid="stMain"]');
+        if (main) main.scrollTo({ top: 0, behavior: 'smooth' });
+        </script>
+        """,
+        height=0,
+    )
+    st.session_state.scroll_to_top_after_grade = False
+
 tab_quiz, tab_graph, tab_route, tab_history, tab_create = tabs
 
 with tab_quiz:
@@ -733,7 +860,9 @@ with tab_quiz:
                         st.session_state.training_save_error = None
                 try:
                     scores = run_gnn_diagnosis(
-                        details, subject["concepts"], subject["edges"]
+                        _cumulative_grade_details(details),
+                        subject["concepts"],
+                        subject["edges"],
                     )
                 except (ImportError, KeyError, OSError, RuntimeError, TypeError, ValueError) as error:
                     st.error(f"Không thể chạy chẩn đoán GNN: {error}")
@@ -752,6 +881,7 @@ with tab_quiz:
                     st.session_state.answered_count = len(user_answers)
                     st.session_state.mastery_scores = scores
                     st.session_state.loaded_history_details = None
+                    st.session_state.scroll_to_top_after_grade = True
                     st.rerun()
 
 with tab_graph:
@@ -790,7 +920,6 @@ with tab_graph:
             questions=subject["questions"],
         )
         components.html(html, height=620, scrolling=True)
-        st.subheader("Giải thích chi tiết từng khái niệm")
         explanations = generate_concept_explanations(
             scores,
             details,
@@ -800,7 +929,15 @@ with tab_graph:
             edges=subject["edges"],
             questions=subject["questions"],
         )
-        for concept in concepts:
+        st.subheader("Phân tích lỗ hổng kiến thức")
+        target_concepts = [
+            concept for concept in concepts
+            if scores.get(concept["concept_id"], 0.5) < 0.5
+        ]
+        if not target_concepts:
+            st.success("Không có lỗ hổng kiến thức cần phân tích.")
+
+        for concept in target_concepts:
             explanation = explanations[concept["concept_id"]]
             with st.container(border=True):
                 st.markdown(
@@ -818,11 +955,34 @@ with tab_route:
         subject_concepts = cast(list[Concept], subject["concepts"])
         concepts = [
             concept for concept in subject_concepts
-            if scores.get(concept["concept_id"], 0.5) < 0.5
+            if scores.get(concept["concept_id"], 0.5) < 0.75
         ]
+        concepts = sorted(
+            concepts,
+            key=lambda concept: scores.get(concept["concept_id"], 0.5),
+        )
         if not concepts:
-            st.success("Không có lỗ hổng kiến thức cần ôn tập.")
+            st.success("Không có node nào dưới 75% cần ôn tập.")
+
+        grade_result = cast(dict[str, Any] | None, st.session_state.grade_result)
+        route_details: list[GradeDetail] = (
+            st.session_state.loaded_history_details
+            if st.session_state.loaded_history_details is not None
+            else (grade_result or {}).get("details", [])
+        )
+        route_explanations = generate_reinforcement_explanations(
+            route_details,
+            st.session_state.quiz_questions,
+            subject_concepts,
+            subject["edges"],
+            subject["questions"],
+            scores,
+        )
+
         for concept in concepts:
+            concept_id = str(concept["concept_id"])
+            score = float(scores.get(concept_id, 0.5))
+            status = "🔴 Lỗ hổng" if score < 0.5 else "🟠 Cần củng cố"
             references = cast(
                 list[dict[str, Any]],
                 concept.get("doc_references", []),
@@ -853,11 +1013,54 @@ with tab_route:
                     or concept.get("name")
                     or concept["concept_id"]
                 )
-                st.markdown(f"**{name}**")
+                st.markdown(f"**{status} · {name}** — {score:.0%}")
+                study_steps = route_explanations[concept_id].get("study_steps", [])
+                if study_steps:
+                    st.markdown("**Thứ tự ôn tập đề xuất**")
+                    for step in study_steps:
+                        st.markdown(f"- {step}")
                 if locations:
                     st.caption("Xem lại: " + " · ".join(locations))
                 else:
                     st.caption("Chưa có thông tin trang trong slide/giáo trình.")
+
+        if concepts:
+            if st.button(
+                "Tạo bài kiểm tra ôn tập",
+                type="primary",
+                use_container_width=True,
+            ):
+                for question in cast(list[Question], st.session_state.quiz_questions):
+                    st.session_state.pop(
+                        f"radio_{question['question_id']}",
+                        None,
+                    )
+                rework_questions = _select_route_questions(
+                    subject,
+                    concepts,
+                    scores,
+                    route_details,
+                )
+                st.session_state.quiz_questions = rework_questions
+                st.session_state.quiz_option_orders = {
+                    question["question_id"]: random.sample(["A", "B", "C", "D"], k=4)
+                    for question in rework_questions
+                }
+                st.session_state.limit_per_concept = 2
+                user = cast(User | None, st.session_state.user)
+                if user and int(subject["subject_id"]) > 0:
+                    st.session_state.session_id = None
+                else:
+                    st.session_state.session_id = random.randint(1, 2**31 - 1)
+                st.session_state.grade_result = None
+                st.session_state.answered_count = 0
+                st.session_state.loaded_history_details = None
+                st.session_state.training_data_saved = False
+                st.session_state.training_save_error = None
+                st.toast(
+                    f"Đã tạo bài kiểm tra ôn tập với {len(rework_questions)} câu."
+                )
+                st.rerun()
 
 with tab_history:
     history = _history_for_user_and_subject()
@@ -887,99 +1090,4 @@ with tab_history:
                 st.rerun()
 
 with tab_create:
-    st.subheader("Khởi tạo môn học từ học liệu")
-    with st.form("create_subject_form"):
-        name = st.text_input("Tên môn học")
-        description = st.text_area("Mô tả")
-        bloom_cols = st.columns(3)
-        bloom_1 = bloom_cols[0].number_input("Nhận biết (%)", min_value=0, max_value=100, value=30)
-        bloom_2 = bloom_cols[1].number_input("Thông hiểu (%)", min_value=0, max_value=100, value=40)
-        bloom_3 = bloom_cols[2].number_input("Vận dụng (%)", min_value=0, max_value=100, value=30)
-        uploaded_files = st.file_uploader(
-            "Tải học liệu (PDF, PPTX, DOCX)",
-            type=["pdf", "pptx", "docx"],
-            accept_multiple_files=True,
-        )
-        st.caption("Cần cấu hình GEMINI_API_KEY để sinh bộ đề từ học liệu.")
-        training_consent = st.checkbox(
-            "Cho phép dùng tài liệu này làm dữ liệu huấn luyện sau này (không bắt buộc).",
-            value=False,
-        )
-        create = st.form_submit_button("Tạo bộ đề & Chấm điểm chất lượng", type="primary")
-    if create:
-        total = bloom_1 + bloom_2 + bloom_3
-        if total != 100:
-            st.error(f"Tổng tỷ lệ Bloom hiện là {total}%; cần bằng 100%.")
-        else:
-            try:
-                result: Subject = generate_and_evaluate_subject(
-                    name,
-                    description,
-                    uploaded_files,
-                    {
-                        "1": bloom_1 / 100,
-                        "2": bloom_2 / 100,
-                        "3": bloom_3 / 100,
-                    },
-                )
-                subjects = cast(dict[int, Subject], st.session_state.subjects)
-                if any(
-                    subject["subject_name"].casefold() == name.strip().casefold()
-                    for subject in subjects.values()
-                ):
-                    raise ValueError("Tên môn học đã tồn tại trong danh sách.")
-                user = cast(User | None, st.session_state.user)
-                if user:
-                    new_id = db.create_subject(
-                        name.strip(),
-                        result["bloom_target"],
-                        description.strip(),
-                        created_by=int(user["user_id"]),
-                    )
-                    try:
-                        db.save_subject_knowledge_graph(
-                            new_id,
-                            result["concepts"],
-                            result["edges"],
-                            result["questions"],
-                            result["quality_report"],
-                            user_id=int(user["user_id"]),
-                        )
-                        db.save_subject_documents(
-                            new_id,
-                            result["documents"],
-                            uploaded_by=int(user["user_id"]),
-                            training_consent=training_consent,
-                        )
-                        result = db.get_subject_bundle(
-                            new_id, user_id=int(user["user_id"])
-                        )
-                    except (ValueError, OSError, RuntimeError, KeyError, TypeError, sqlite3.Error):
-                        db.delete_subject(new_id, created_by=int(user["user_id"]))
-                        raise
-                else:
-                    new_id = min([0, *subjects.keys()]) - 1
-                    result["subject_id"] = new_id
-                    st.session_state.guest_subjects[new_id] = result
-                    st.info(
-                        "Môn học và tài liệu Guest chỉ được giữ trong phiên trình duyệt này."
-                    )
-                subjects[new_id] = result
-                st.session_state.active_subject_id = new_id
-                st.session_state.quality_subject_id = new_id
-                st.session_state.quality_edited_questions = None
-                _reset_quiz()
-                st.success("Đã tạo môn học. Câu hỏi do AI tạo cần được giảng viên rà soát.")
-            except (
-                ValueError, OSError, RuntimeError, KeyError, TypeError,
-                ImportError, sqlite3.Error,
-            ) as error:
-                st.error(f"Không thể tạo bộ đề: {error}")
-    subjects = cast(dict[int, Subject], st.session_state.subjects)
-    quality_subject_id = cast(int | None, st.session_state.quality_subject_id)
-    if quality_subject_id in subjects:
-        _render_quality_report(
-            subjects[quality_subject_id]
-        )
-    else:
-        st.info("Tạo một môn học để xem báo cáo kiểm định và chỉnh sửa câu hỏi.")
+    render_subject_management_tab(_reset_quiz)
