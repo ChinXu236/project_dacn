@@ -405,6 +405,67 @@ def delete_subject(subject_id: int, created_by: int, db_path: str = DB_PATH) -> 
         conn.close()
 
 
+def _save_subject_documents_in_transaction(
+    conn: sqlite3.Connection,
+    subject_id: int,
+    documents: list[Dict[str, Any]],
+    uploaded_by: Optional[int],
+    training_consent: bool,
+    stored_paths: list[str],
+) -> list[Dict[str, Any]]:
+    os.makedirs(UPLOAD_DIR, exist_ok=True)
+    subject = conn.execute(
+        "SELECT created_by FROM subjects WHERE subject_id = ?", (subject_id,)
+    ).fetchone()
+    if subject is None:
+        raise ValueError(f"Môn học {subject_id} không tồn tại.")
+    if subject["created_by"] != uploaded_by:
+        raise ValueError("Chỉ chủ sở hữu môn học mới được thêm tài liệu.")
+
+    saved: list[Dict[str, Any]] = []
+    for document in documents:
+        filename = os.path.basename(str(document["filename"]))
+        extension = os.path.splitext(filename)[1].lower()
+        if extension not in ALLOWED_DOCUMENT_EXTENSIONS:
+            raise ValueError(f"Định dạng tài liệu không được hỗ trợ: {extension}")
+        content = document["content"]
+        if not isinstance(content, bytes):
+            raise TypeError("Nội dung tài liệu phải ở dạng bytes.")
+        storage_key = f"{uuid.uuid4().hex}{extension}"
+        target_path = os.path.abspath(os.path.join(UPLOAD_DIR, storage_key))
+        upload_root = os.path.abspath(UPLOAD_DIR)
+        if os.path.commonpath([upload_root, target_path]) != upload_root:
+            raise ValueError("Đường dẫn lưu tài liệu không hợp lệ.")
+        with open(target_path, "xb") as target:
+            target.write(content)
+        stored_paths.append(target_path)
+        sha256 = hashlib.sha256(content).hexdigest()
+        content_type = mimetypes.guess_type(filename)[0] or "application/octet-stream"
+        cursor = conn.execute(
+            """INSERT INTO subject_documents
+               (subject_id, uploaded_by, filename, storage_key, content_type,
+                file_size, sha256, training_consent)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+            (
+                subject_id, uploaded_by, filename, storage_key, content_type,
+                len(content), sha256, int(training_consent),
+            ),
+        )
+        if cursor.lastrowid is None:
+            raise RuntimeError("Không thể lưu metadata tài liệu.")
+        saved.append({
+            "document_id": cursor.lastrowid,
+            "subject_id": subject_id,
+            "uploaded_by": uploaded_by,
+            "filename": filename,
+            "content_type": content_type,
+            "file_size": len(content),
+            "sha256": sha256,
+            "training_consent": int(training_consent),
+        })
+    return saved
+
+
 def save_subject_knowledge_graph(
     subject_id: int,
     concepts: List[Dict[str, Any]],
@@ -413,9 +474,14 @@ def save_subject_knowledge_graph(
     quality_report: Dict[str, Any],
     db_path: str = DB_PATH,
     user_id: Optional[int] = None,
+    documents: Optional[list[Dict[str, Any]]] = None,
+    uploaded_by: Optional[int] = None,
+    training_consent: bool = False,
 ) -> None:
     """Lưu toàn bộ đồ thị khái niệm, cạnh, bộ câu hỏi và báo cáo kiểm định của 1 môn."""
     conn = get_connection(db_path)
+    stored_paths: list[str] = []
+    committed = False
     try:
         with conn:
             subject = conn.execute(
@@ -498,7 +564,21 @@ def save_subject_knowledge_graph(
             )
             if updated.rowcount != 1:
                 raise ValueError(f"Không tìm thấy môn học {subject_id}.")
+            if documents:
+                _save_subject_documents_in_transaction(
+                    conn,
+                    subject_id,
+                    documents,
+                    uploaded_by,
+                    training_consent,
+                    stored_paths,
+                )
+        committed = True
     finally:
+        if not committed:
+            for path in stored_paths:
+                if os.path.isfile(path):
+                    os.remove(path)
         conn.close()
 
 
@@ -674,60 +754,19 @@ def save_subject_documents(
     training_consent: bool = False,
     db_path: str = DB_PATH,
 ) -> list[Dict[str, Any]]:
-    os.makedirs(UPLOAD_DIR, exist_ok=True)
     conn = get_connection(db_path)
     stored_paths: list[str] = []
     committed = False
     try:
-        saved: list[Dict[str, Any]] = []
         with conn:
-            subject = conn.execute(
-                "SELECT created_by FROM subjects WHERE subject_id = ?", (subject_id,)
-            ).fetchone()
-            if subject is None:
-                raise ValueError(f"Môn học {subject_id} không tồn tại.")
-            if subject["created_by"] != uploaded_by:
-                raise ValueError("Chỉ chủ sở hữu môn học mới được thêm tài liệu.")
-            for document in documents:
-                filename = os.path.basename(str(document["filename"]))
-                extension = os.path.splitext(filename)[1].lower()
-                if extension not in ALLOWED_DOCUMENT_EXTENSIONS:
-                    raise ValueError(f"Định dạng tài liệu không được hỗ trợ: {extension}")
-                content = document["content"]
-                if not isinstance(content, bytes):
-                    raise TypeError("Nội dung tài liệu phải ở dạng bytes.")
-                storage_key = f"{uuid.uuid4().hex}{extension}"
-                target_path = os.path.abspath(os.path.join(UPLOAD_DIR, storage_key))
-                upload_root = os.path.abspath(UPLOAD_DIR)
-                if os.path.commonpath([upload_root, target_path]) != upload_root:
-                    raise ValueError("Đường dẫn lưu tài liệu không hợp lệ.")
-                with open(target_path, "xb") as target:
-                    target.write(content)
-                stored_paths.append(target_path)
-                sha256 = hashlib.sha256(content).hexdigest()
-                content_type = mimetypes.guess_type(filename)[0] or "application/octet-stream"
-                cursor = conn.execute(
-                    """INSERT INTO subject_documents
-                       (subject_id, uploaded_by, filename, storage_key, content_type,
-                        file_size, sha256, training_consent)
-                       VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
-                    (
-                        subject_id, uploaded_by, filename, storage_key, content_type,
-                        len(content), sha256, int(training_consent),
-                    ),
-                )
-                if cursor.lastrowid is None:
-                    raise RuntimeError("Không thể lưu metadata tài liệu.")
-                saved.append({
-                    "document_id": cursor.lastrowid,
-                    "subject_id": subject_id,
-                    "uploaded_by": uploaded_by,
-                    "filename": filename,
-                    "content_type": content_type,
-                    "file_size": len(content),
-                    "sha256": sha256,
-                    "training_consent": int(training_consent),
-                })
+            saved = _save_subject_documents_in_transaction(
+                conn,
+                subject_id,
+                documents,
+                uploaded_by,
+                training_consent,
+                stored_paths,
+            )
         committed = True
         return saved
     finally:
